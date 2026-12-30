@@ -205,12 +205,12 @@ jobs:
                   encoding="utf-8"
               )
 
-              # Never replace an existing tag/release. Atomic creation rejects a conflicting ref.
-              created_ref = json.loads(gh(
-                  "api", "--method", "POST", f"repos/{repo}/git/refs",
-                  "-f", f"ref=refs/tags/{tag}", "-f", f"sha={sha}"
-              ))
-              assert created_ref["ref"] == f"refs/tags/{tag}" and created_ref["object"]["sha"] == sha
+              # A release operator creates the immutable version tag using their
+              # authorized account after the successful build. The CI token may
+              # never create, move or replace a tag at a historical commit.
+              verified_ref = api(f"git/ref/tags/{tag}")
+              assert verified_ref["ref"] == f"refs/tags/{tag}"
+              assert verified_ref["object"]["type"] == "commit" and verified_ref["object"]["sha"] == sha
               gh(
                   "release", "create", tag, *(str(path) for path in assets),
                   "--repo", repo, "--verify-tag", "--draft", "--prerelease",
