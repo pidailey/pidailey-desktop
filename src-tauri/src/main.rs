@@ -2,9 +2,10 @@
 
 mod notifications;
 mod shell_policy;
+mod startup;
 mod updates;
 
-use shell_policy::{external_destination, Service};
+use shell_policy::{external_destination, startup_url, Service};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -197,7 +198,7 @@ impl ShellState {
         Self {
             selected: Arc::new(Mutex::new(Service::Workflow)),
             last_browser_open: Arc::new(Mutex::new(None)),
-            active: Arc::new(AtomicBool::new(true)),
+            active: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -235,13 +236,28 @@ fn wake(slot: &MonitorSlot) {
     }
 }
 
+fn retire_startup(window: &WebviewWindow) {
+    if let Some(state) = window.try_state::<Arc<startup::Startup>>() { state.finish(); }
+    if let Some(splash) = window.app_handle().get_webview_window("startup") {
+        let _ = splash.destroy();
+    }
+}
+
 fn show_window(window: &WebviewWindow) {
-    let _ = window.show();
+    if window.show().is_ok() { retire_startup(window); }
     let _ = window.unminimize();
     let _ = window.set_focus();
 }
 
 fn hide_window(window: &WebviewWindow, can_hide_to_tray: bool) {
+    if let Some(state) = window.try_state::<Arc<startup::Startup>>() {
+        if state.pending() {
+            // Explicit hide during startup must not be undone by a late page
+            // load or watchdog. On Linux ensure a recoverable taskbar window.
+            if window.show().is_err() { return; }
+            retire_startup(window);
+        }
+    }
     if can_hide_to_tray {
         let _ = window.hide();
     } else {
@@ -249,6 +265,29 @@ fn hide_window(window: &WebviewWindow, can_hide_to_tray: bool) {
         // a normal taskbar/dock minimization is always recoverable.
         let _ = window.minimize();
     }
+}
+
+fn reveal_startup(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<Arc<startup::Startup>>() {
+        if state.should_reveal() {
+            if let Some(main) = app.get_webview_window("main") {
+                // Don't steal focus from another application while loading.
+                let owns_focus = app.get_webview_window("startup")
+                    .is_some_and(|splash| splash.is_focused().unwrap_or(false));
+                if main.show().is_ok() { retire_startup(&main); }
+                let _ = main.unminimize();
+                if owns_focus { let _ = main.set_focus(); }
+            }
+        }
+    }
+}
+
+fn request_startup(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<Arc<startup::Startup>>() else { return };
+    if !state.pending() { return; }
+    state.request();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || reveal_startup(&handle));
 }
 
 fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<TrayUi> {
@@ -354,6 +393,38 @@ fn main() {
             let edit_menu = edit_menu.cut().copy().paste().select_all().build()?;
             app.set_menu(MenuBuilder::new(app).item(&workspace_menu).item(&edit_menu).build()?)?;
 
+            // Bundled, offline, no-JavaScript branded launch window. The main
+            // webview loads concurrently behind it, not after a fake delay.
+            let startup = Arc::new(startup::Startup::new());
+            app.manage(startup.clone());
+            let splash = WebviewWindowBuilder::new(app, "startup", WebviewUrl::App("splash.html".into()))
+                .title("Pidailey")
+                .inner_size(340.0, 250.0)
+                .center()
+                .resizable(false)
+                .decorations(false)
+                .skip_taskbar(true)
+                .theme(Some(Theme::Dark))
+                .background_color(tauri::webview::Color(13, 13, 13, 255))
+                .disable_javascript()
+                .devtools(false)
+                .on_navigation(startup_url)
+                .on_new_window(|_, _| NewWindowResponse::Deny)
+                .build().ok();
+            if let Some(splash) = &splash {
+                #[cfg(not(target_os = "macos"))]
+                let _ = splash.hide_menu();
+                let handle = app.handle().clone();
+                splash.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        if handle.try_state::<Arc<startup::Startup>>().is_some_and(|s| s.pending()) {
+                            api.prevent_close();
+                            request_startup(&handle);
+                        }
+                    }
+                });
+            } else { startup.finish(); }
+
             let navigation_state = state.clone();
             let popup_state = state.clone();
             let title_status = current_status.clone();
@@ -363,6 +434,9 @@ fn main() {
             let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(Service::Workflow.url()))
                 .title(title(INITIAL_STATUS))
                 .inner_size(1280.0, 800.0)
+                .visible(splash.is_none())
+                .focused(splash.is_none())
+                .background_color(tauri::webview::Color(0, 0, 0, 255))
                 .min_inner_size(620.0, 430.0)
                 .theme(Some(Theme::Dark))
                 .devtools(false)
@@ -388,10 +462,11 @@ fn main() {
                     popup_state.open_external(&url, true);
                     NewWindowResponse::Deny
                 })
-                .on_page_load(move |_window, payload| {
+                .on_page_load(move |window, payload| {
                     wake(&load_monitor);
                     if payload.event() != PageLoadEvent::Finished { return }
                     let Some(service) = Service::from_url(payload.url()) else { return };
+                    request_startup(window.app_handle());
                     let Ok(mut pending) = load_pending.lock() else { return };
                     if *pending != Some(service) { return }
                     *pending = None;
@@ -483,6 +558,8 @@ fn main() {
                 }
             });
 
+            state.active.store(is_foreground(&window), Ordering::Release);
+
             // The native menu and tray menu use unique IDs and a single handler.
             // Explicit tray actions restore the real existing webview (no reload
             // on Show/Hide), and only explicit Refresh reloads the current page.
@@ -551,6 +628,21 @@ fn main() {
                     _ => {}
                 }
             });
+            // No minimum splash duration: real navigation can reveal it as
+            // soon as native setup is complete. Offline startup is bounded.
+            startup.setup_complete();
+            if startup.should_reveal() {
+                reveal_startup(app.handle());
+            }
+            if startup.pending() {
+                let watchdog = startup.clone();
+                let handle = app.handle().clone();
+                if std::thread::Builder::new().name("pidailey-startup".into()).spawn(move || {
+                    if watchdog.wait_for_deadline() { request_startup(&handle); }
+                }).is_err() {
+                    request_startup(app.handle());
+                }
+            }
             Ok(())
         })
         .build(tauri::generate_context!())

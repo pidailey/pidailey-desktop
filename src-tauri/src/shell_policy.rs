@@ -30,6 +30,18 @@ impl Service {
     }
 }
 
+// Allow only the packaged loading page in the independent splash window.
+pub fn startup_url(url: &Url) -> bool {
+    url.path() == "/splash.html"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && ((url.scheme() == "tauri" && url.host_str() == Some("localhost"))
+            || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost")))
+}
+
 fn safe_https(url: &Url) -> bool {
     url.scheme() == "https"
         && url.host_str().is_some()
@@ -142,5 +154,19 @@ mod tests {
         assert_eq!(external_destination(&preview, Service::Workflow, false), None);
         assert_eq!(external_destination(&preview, Service::Workflow, true), Some(preview));
         assert_eq!(external_destination(&parse("https://example.org/programmatic-redirect"), Service::Workflow, false), None);
+    }
+}
+
+
+#[cfg(test)]
+mod startup_url_tests {
+    use super::*;
+    #[test] fn packaged_splash_only() {
+        for value in ["tauri://localhost/splash.html", "http://tauri.localhost/splash.html", "https://tauri.localhost/splash.html"] {
+            assert!(startup_url(&Url::parse(value).unwrap()));
+        }
+        for value in ["https://workflow.pidailey.workers.dev/splash.html", "https://tauri.localhost.evil.test/splash.html", "http://tauri.localhost/splash.html?code=abc", "tauri://localhost/index.html", "tauri://localhost/splash.html#secret", "http://user@tauri.localhost/splash.html", "http://tauri.localhost:8080/splash.html"] {
+            assert!(!startup_url(&Url::parse(value).unwrap()));
+        }
     }
 }

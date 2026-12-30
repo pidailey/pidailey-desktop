@@ -206,3 +206,31 @@ test('native notifications remain opt-in, scoped and independent of remote IPC',
   assert.match(main, /Open pairing settings/);
   assert.match(main, /notice_monitor\.stop\(\)/);
 });
+
+test('native launch screen is bundled, animated, local-only and bounded', () => {
+  const main = read('src-tauri/src/main.rs');
+  const policy = read('src-tauri/src/shell_policy.rs');
+  const state = read('src-tauri/src/startup.rs');
+  const splash = read('frontend/splash.html');
+  const css = read('frontend/splash.css');
+  assert.match(splash, /src="icon\.png"/);
+  assert.match(splash, /href="splash\.css"/);
+  assert.match(splash, /role="progressbar"/);
+  assert.doesNotMatch(splash, /<script|<iframe|<form|aria-valuenow|https?:\/\//i);
+  assert.match(css, /background: #f7d941/);
+  assert.match(css, /@keyframes arrive/);
+  assert.match(css, /@keyframes scan/);
+  assert.match(css, /prefers-reduced-motion: reduce/);
+  assert.doesNotMatch(css, /url\(\s*['"]?https?:/i);
+  assert.match(main, /WebviewUrl::App\("splash\.html"\.into\(\)\)/);
+  assert.match(main, /\.disable_javascript\(\)/);
+  assert.match(main, /\.on_navigation\(startup_url\)/);
+  assert.match(main, /\.visible\(splash\.is_none\(\)\)/);
+  assert.match(main, /PageLoadEvent::Finished/);
+  assert.match(main, /request_startup\(window\.app_handle\(\)\)/);
+  assert.match(main, /splash\.destroy\(\)/);
+  assert.match(state, /STARTUP_LIMIT: Duration = Duration::from_secs\(12\)/);
+  assert.match(state, /wait_timeout_while/);
+  assert.doesNotMatch(state, /thread::sleep/);
+  assert.match(policy, /url\.path\(\) == "\/splash\.html"/);
+});

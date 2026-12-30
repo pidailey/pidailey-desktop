@@ -4,6 +4,10 @@ A native, installable Tauri desktop window for [Pidailey Workflow](https://workf
 
 This separate application does not bundle, alter or deploy either website. It uses the platform's own WebView (WebView2 on Windows, WKWebView on macOS and WebKitGTK on Linux). The interface and backend continue to be served by your existing live HTTPS websites. Website authentication, permissions, storage and publishing safeguards remain server-controlled. Internet access is required.
 
+## Native launch screen
+
+A local, branded startup window shows the existing rounded Pidailey app icon and a smoothly animated yellow loading bar. It is bundled with the installer and opens without needing a network request. The real Workflow window loads concurrently. The launch screen retires as soon as the first allowed page finishes loading and native setup is ready, with a 12-second maximum wait before revealing the main window if the connection is slow. No fixed minimum duration, fake percentage, WebView bridge, or extra status requests are added. Reduced-motion settings suppress the animations. Website sections retain their own live styling and navigation.
+
 ## Live website updates
 
 Opening or manually refreshing a workspace loads the live website; website data continues to update according to its own normal UI logic. The desktop app checks actual live deployment evidence while the workspace is visible and focused, and stops unnecessary background checks while hidden or minimized. It never treats a GitHub push alone as proof of deployment. When a new web UI revision is detected, it offers a refresh instead of interrupting an active workflow. A missed or failed check never replaces the current loaded page with an error.
