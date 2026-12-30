@@ -13,7 +13,7 @@ const root = process.argv[2] ? resolve(process.argv[2]) : fileURLToPath(new URL(
 const native = existsSync(resolve(root,'src-tauri/src/desktop_panel.rs')) ? root : resolve(root,'../../integrated');
 const html=readFileSync(resolve(root,'frontend/desktop-settings.html'),'utf8');
 const css=readFileSync(resolve(root,'frontend/desktop-settings.css'),'utf8');
-const panel=readFileSync(resolve(native,'src-tauri/src/desktop_panel.rs'),'utf8');
+const panel=readFileSync(resolve(native,'src-tauri/src/desktop_panel.rs'),'utf8').replace(/\r\n/g,'\n');
 const config=JSON.parse(readFileSync(resolve(native,'src-tauri/tauri.conf.json'),'utf8'));
 const sha=s=>createHash('sha256').update(s).digest('hex');
 const names=['settings','sdk','notifications','downloads','about','palette','diagnostics'];
