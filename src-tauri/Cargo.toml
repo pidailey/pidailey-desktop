@@ -1,0 +1,16 @@
+[package]
+name = "pidailey-desktop"
+version = "0.1.0"
+description = "A native desktop window for Pidailey Workflow and Console"
+authors = ["Subhajit Maji"]
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = "=2.8.1"
+
+[dependencies]
+tauri = { version = "=2.13.1", features = ["tray-icon", "image-png"] }
+open = "=5.4.5"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+sha2 = "0.10"

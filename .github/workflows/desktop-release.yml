@@ -1,0 +1,227 @@
+name: Publish Pidailey desktop prerelease
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Exact successful desktop-build Actions run ID
+        required: true
+        type: string
+      expected_commit_sha:
+        description: Full 40-character commit SHA of that build
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: pidailey-desktop-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'pidailey/pidailey-desktop' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_PROMPT_DISABLED: '1'
+      BUILD_RUN_ID: ${{ inputs.build_run_id }}
+      EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+    steps:
+      - name: Verify exact completed build, installers, and publish prerelease
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import stat
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          if not __debug__:
+              raise RuntimeError("Release validation assertions must be enabled")
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          repo_id = int(os.environ["GITHUB_REPOSITORY_ID"])
+          run_id = os.environ["BUILD_RUN_ID"]
+          sha = os.environ["EXPECTED_SHA"]
+          assert repo == "pidailey/pidailey-desktop"
+          assert re.fullmatch(r"[1-9][0-9]{0,19}", run_id), "Invalid build run ID"
+          assert re.fullmatch(r"[0-9a-f]{40}", sha), "Expected full lowercase Git commit SHA"
+
+          def gh(*args):
+              return subprocess.check_output(["gh", *args], text=True)
+
+          def api(path):
+              return json.loads(gh("api", f"repos/{repo}/{path}"))
+
+          run = api(f"actions/runs/{run_id}")
+          workflow = api("actions/workflows/desktop-build.yml")
+          assert run["id"] == int(run_id)
+          assert run["workflow_id"] == workflow["id"]
+          assert workflow["path"] == ".github/workflows/desktop-build.yml"
+          assert run["path"] == workflow["path"]
+          assert run["repository"]["id"] == repo_id
+          assert run["head_repository"]["id"] == repo_id
+          assert run["head_branch"] == "main"
+          assert run["event"] == "workflow_dispatch"
+          assert run["status"] == "completed" and run["conclusion"] == "success"
+          assert run["head_sha"] == sha
+
+          def source(path):
+              file = api(f"contents/{path}?ref={sha}")
+              assert file["type"] == "file" and file["encoding"] == "base64"
+              return base64.b64decode(file["content"]).decode("utf-8")
+
+          version = json.loads(source("package.json"))["version"]
+          assert re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version)
+          assert json.loads(source("src-tauri/tauri.conf.json"))["version"] == version
+          package = source("src-tauri/Cargo.toml").split("[package]", 1)[1].split("\n[", 1)[0]
+          assert re.search(r'^version\s*=\s*"' + re.escape(version) + r'"\s*$', package, re.M)
+          tag = f"v{version}"
+
+          expected = {
+              "windows-x64": (".exe",),
+              "macos-arm64": (".dmg",),
+              "macos-x64": (".dmg",),
+              "linux-x64": (".deb", ".AppImage"),
+          }
+          by_name = {f"pidailey-{platform}-{sha}": platform for platform in expected}
+          response = api(f"actions/runs/{run_id}/artifacts?per_page=100")
+          artifacts = response["artifacts"]
+          assert response["total_count"] == len(by_name) == len(artifacts)
+          assert {artifact["name"] for artifact in artifacts} == set(by_name)
+          assert len({artifact["id"] for artifact in artifacts}) == len(by_name)
+
+          def digest(path):
+              with path.open("rb") as file:
+                  return hashlib.file_digest(file, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else stream_digest(file)
+
+          def stream_digest(file):
+              result = hashlib.sha256()
+              for block in iter(lambda: file.read(1024 * 1024), b""):
+                  result.update(block)
+              return result.hexdigest()
+
+          with tempfile.TemporaryDirectory(prefix="pidailey-desktop-release-") as temporary:
+              root = Path(temporary)
+              output = root / "release"
+              output.mkdir()
+              for artifact in artifacts:
+                  name = artifact["name"]
+                  artifact_id = artifact["id"]
+                  platform = by_name[name]
+                  assert isinstance(artifact_id, int) and artifact_id > 0
+                  assert artifact["expired"] is False
+                  assert 0 < artifact["size_in_bytes"] < 2 * 1024**3
+                  if artifact.get("workflow_run"):
+                      assert artifact["workflow_run"]["id"] == int(run_id)
+                      assert artifact["workflow_run"]["head_sha"] == sha
+                  archive = root / f"{platform}.zip"
+                  with archive.open("xb") as file:
+                      subprocess.run(
+                          ["gh", "api", f"repos/{repo}/actions/artifacts/{artifact_id}/zip"],
+                          check=True, stdout=file
+                      )
+                  if artifact.get("digest"):
+                      assert artifact["digest"] == "sha256:" + digest(archive), "Artifact archive digest mismatch"
+                  platform_dir = root / platform
+                  platform_dir.mkdir()
+                  with zipfile.ZipFile(archive) as bundle:
+                      entries = bundle.infolist()
+                      assert len(entries) == len(expected[platform]) + 1
+                      assert len({entry.filename for entry in entries}) == len(entries)
+                      for entry in entries:
+                          filename = entry.filename
+                          assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,199}", filename)
+                          assert not entry.is_dir()
+                          assert not stat.S_ISLNK(entry.external_attr >> 16)
+                          assert 0 < entry.file_size <= (4096 if filename == "SHA256SUMS.txt" else 1024**3)
+                          with bundle.open(entry) as source_file, (platform_dir / filename).open("xb") as target_file:
+                              shutil.copyfileobj(source_file, target_file)
+                  manifest = platform_dir / "SHA256SUMS.txt"
+                  assert manifest.is_file()
+                  installers = {path.name: path for path in platform_dir.iterdir() if path.name != manifest.name}
+                  assert sorted(path.suffix for path in installers.values()) == sorted(expected[platform])
+                  listed = {}
+                  for line in manifest.read_text(encoding="utf-8").splitlines():
+                      match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._ -]{0,199})", line)
+                      assert match, "Invalid checksum manifest line"
+                      checksum, filename = match.groups()
+                      assert filename in installers and filename not in listed
+                      listed[filename] = checksum
+                  assert set(listed) == set(installers)
+                  for filename, installer in installers.items():
+                      assert digest(installer) == listed[filename], "Installer checksum mismatch"
+                      destination = output / f"Pidailey-{platform}-{version}{installer.suffix}"
+                      assert not destination.exists()
+                      shutil.copyfile(installer, destination)
+
+              installers = sorted(output.iterdir())
+              assert len(installers) == 5
+              checksum_file = output / "SHA256SUMS.txt"
+              checksum_file.write_text(
+                  "".join(f"{digest(path)}  {path.name}\n" for path in installers),
+                  encoding="utf-8"
+              )
+              assets = sorted(output.iterdir())
+              local_hashes = {path.name: digest(path) for path in assets}
+              local_sizes = {path.name: path.stat().st_size for path in assets}
+              notes = root / "release-notes.md"
+              notes.write_text(
+                  f"Pidailey Desktop {version} preview. Built by the verified "
+                  f"[desktop build run](https://github.com/{repo}/actions/runs/{run_id}) "
+                  f"at commit `{sha}`. All five installers were checksum-verified.\n\n"
+                  "Windows x64 is unsigned (SmartScreen may warn). Both macOS installers are ad-hoc signed, "
+                  "not Apple-notarized. Follow your operating system's security policy; do not disable it. "
+                  "Verify the download against SHA256SUMS.txt. Native installation and live authenticated "
+                  "site behavior require testing on your actual operating system.\n\n"
+                  "This desktop preview uses the existing live Pidailey websites; it does not deploy, "
+                  "change authentication, or add an unsigned native auto-updater.\n",
+                  encoding="utf-8"
+              )
+
+              # Never replace an existing tag/release. Atomic creation rejects a conflicting ref.
+              created_ref = json.loads(gh(
+                  "api", "--method", "POST", f"repos/{repo}/git/refs",
+                  "-f", f"ref=refs/tags/{tag}", "-f", f"sha={sha}"
+              ))
+              assert created_ref["ref"] == f"refs/tags/{tag}" and created_ref["object"]["sha"] == sha
+              gh(
+                  "release", "create", tag, *(str(path) for path in assets),
+                  "--repo", repo, "--verify-tag", "--draft", "--prerelease",
+                  "--title", f"Pidailey Desktop {tag} (preview)", "--notes-file", str(notes)
+              )
+
+              def release_info():
+                  return json.loads(gh("release", "view", tag, "--repo", repo, "--json",
+                                       "tagName,isDraft,isPrerelease,assets,url"))
+
+              draft = release_info()
+              assert draft["tagName"] == tag and draft["isDraft"] and draft["isPrerelease"]
+              assert len(draft["assets"]) == len(assets)
+              assert {item["name"]: item["size"] for item in draft["assets"]} == local_sizes
+              readback = root / "readback"
+              readback.mkdir()
+              gh("release", "download", tag, "--repo", repo, "--dir", str(readback), "--pattern", "*")
+              assert {path.name: digest(path) for path in readback.iterdir()} == local_hashes
+              assert api(f"git/ref/tags/{tag}")["object"]["sha"] == sha
+
+              # The draft is made public only after complete, exact readback.
+              gh("release", "edit", tag, "--repo", repo, "--draft=false", "--prerelease")
+              published = release_info()
+              assert not published["isDraft"] and published["isPrerelease"]
+              assert api(f"git/ref/tags/{tag}")["object"]["sha"] == sha
+              assert {item["name"]: item["size"] for item in published["assets"]} == local_sizes
+              print("Published checksum-verified desktop prerelease:", published["url"])
+          PY

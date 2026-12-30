@@ -1,0 +1,490 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod shell_policy;
+mod updates;
+
+use shell_policy::{external_destination, Service};
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tauri::{
+    image::Image,
+    menu::{MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder},
+    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
+    webview::{NewWindowResponse, PageLoadEvent},
+    Manager, Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+use updates::{Reachability, Status};
+
+fn browser_open(url: &Url) {
+    // Never log URLs: even normal links can refer to private user resources.
+    if open::that_detached(url.as_str()).is_err() {
+        eprintln!("Pidailey could not open the default browser.");
+    }
+}
+
+const INITIAL_STATUS: Status = Status {
+    reachability: Reachability::Unknown,
+    update_available: false,
+};
+
+fn reachability_text(reachability: Reachability) -> &'static str {
+    match reachability {
+        Reachability::Connected => "🟢 Server",
+        Reachability::Unreachable => "🔴 Server — Unreachable",
+        Reachability::Unknown => "⚪ Server — Checking",
+        Reachability::Paused => "⚪ Server — Paused",
+    }
+}
+
+fn title(status: Status) -> String {
+    let update = if status.update_available { " · Update available" } else { "" };
+    format!("Pidailey · {}{update}", reachability_text(status.reachability))
+}
+
+fn refresh_text(available: bool) -> &'static str {
+    if available { "Update available — Refresh website" } else { "Refresh website" }
+}
+
+fn tray_image(reachability: Reachability) -> tauri::Result<Image<'static>> {
+    let png: &'static [u8] = match reachability {
+        Reachability::Connected => include_bytes!("../icons/tray-healthy.png"),
+        Reachability::Unreachable => include_bytes!("../icons/tray-offline.png"),
+        Reachability::Unknown | Reachability::Paused => include_bytes!("../icons/tray-unknown.png"),
+    };
+    Image::from_bytes(png)
+}
+
+fn is_foreground(window: &WebviewWindow) -> bool {
+    window.is_visible().unwrap_or(false)
+        && window.is_focused().unwrap_or(false)
+        && !window.is_minimized().unwrap_or(true)
+}
+
+#[derive(Clone)]
+struct TrayUi {
+    icon: TrayIcon,
+    refresh: MenuItem<tauri::Wry>,
+    status: MenuItem<tauri::Wry>,
+}
+
+#[derive(Clone)]
+struct Indicator {
+    window: WebviewWindow,
+    current: Arc<Mutex<Status>>,
+    // Drop a queued foreground result if hide/restore changed the window epoch.
+    visibility_epoch: Arc<AtomicU64>,
+    refresh: MenuItem<tauri::Wry>,
+    status: MenuItem<tauri::Wry>,
+    tray: Option<TrayUi>,
+}
+
+impl Indicator {
+    fn status_now(&self) -> Status {
+        self.current.lock().map(|value| *value).unwrap_or(INITIAL_STATUS)
+    }
+
+    /// Runs on the application's main thread. Never hold the state lock while
+    /// invoking a platform UI operation; menu/tray setters can dispatch to it.
+    fn apply(&self, mut status: Status) {
+        if !is_foreground(&self.window) {
+            status.reachability = Reachability::Paused;
+        }
+        let Some(previous) = self.current.lock().ok().map(|mut current| {
+            let previous = *current;
+            *current = status;
+            previous
+        }) else { return };
+        if previous == status {
+            return;
+        }
+        let _ = self.window.set_title(&title(status));
+        let _ = self.status.set_text(reachability_text(status.reachability));
+        let _ = self.refresh.set_text(refresh_text(status.update_available));
+        if let Some(tray) = &self.tray {
+            let _ = tray.status.set_text(reachability_text(status.reachability));
+            let _ = tray.refresh.set_text(refresh_text(status.update_available));
+            let _ = tray.icon.set_tooltip(Some(title(status)));
+            if previous.reachability != status.reachability {
+                if let Ok(image) = tray_image(status.reachability) {
+                    let _ = tray.icon.set_icon(Some(image));
+                }
+            }
+        }
+    }
+
+    /// Native hide/focus-loss events blank health before the platform's
+    /// visibility/focus query necessarily catches up with the event.
+    fn pause(&self) {
+        self.visibility_epoch.fetch_add(1, Ordering::AcqRel);
+        let mut status = self.status_now();
+        status.reachability = Reachability::Paused;
+        self.apply(status);
+    }
+
+    /// Native visibility events blank stale health immediately without fetching.
+    fn visibility_changed(&self) {
+        let mut status = self.status_now();
+        let next = if !is_foreground(&self.window) {
+            Reachability::Paused
+        } else if status.reachability == Reachability::Paused {
+            Reachability::Unknown
+        } else {
+            status.reachability
+        };
+        if status.reachability != next {
+            self.visibility_epoch.fetch_add(1, Ordering::AcqRel);
+            status.reachability = next;
+            self.apply(status);
+        }
+    }
+
+    /// A site switch invalidates the previous site's displayed health before
+    /// the new origin has been checked; never paint its old green status.
+    fn origin_changed(&self) {
+        self.visibility_epoch.fetch_add(1, Ordering::AcqRel);
+        self.publish(INITIAL_STATUS);
+    }
+
+    /// The health thread may publish from outside the native event loop.
+    fn publish(&self, status: Status) {
+        let epoch = self.visibility_epoch.load(Ordering::Acquire);
+        let ui = self.clone();
+        let _ = self.window.run_on_main_thread(move || {
+            if ui.visibility_epoch.load(Ordering::Acquire) == epoch {
+                ui.apply(status);
+            }
+        });
+    }
+}
+
+#[derive(Clone)]
+struct ShellState {
+    selected: Arc<Mutex<Service>>,
+    last_browser_open: Arc<Mutex<Option<Instant>>>,
+    // Do not launch external pages from a hidden/inactive workspace.
+    active: Arc<AtomicBool>,
+}
+
+impl ShellState {
+    fn new() -> Self {
+        Self {
+            selected: Arc::new(Mutex::new(Service::Workflow)),
+            last_browser_open: Arc::new(Mutex::new(None)),
+            active: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn selected(&self) -> Service {
+        self.selected.lock().map(|value| *value).unwrap_or(Service::Workflow)
+    }
+
+    fn select(&self, service: Service) {
+        if let Ok(mut selected) = self.selected.lock() {
+            *selected = service;
+        }
+    }
+
+    fn open_external(&self, url: &Url, popup: bool) {
+        if !self.active.load(Ordering::Acquire) { return }
+        let Some(destination) = external_destination(url, self.selected(), popup) else { return };
+        // Prevent redirect/pop-up bursts spawning many browser windows.
+        // Explicit native Open in browser is not throttled.
+        let Ok(mut last) = self.last_browser_open.lock() else { return };
+        let now = Instant::now();
+        if last.is_some_and(|value| now.duration_since(value) < Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        browser_open(&destination);
+    }
+}
+
+type MonitorSlot = Arc<Mutex<Option<updates::Monitor>>>;
+
+fn wake(slot: &MonitorSlot) {
+    if let Some(monitor) = slot.lock().ok().and_then(|value| value.clone()) {
+        monitor.wake();
+    }
+}
+
+fn show_window(window: &WebviewWindow) {
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+}
+
+fn hide_window(window: &WebviewWindow, can_hide_to_tray: bool) {
+    if can_hide_to_tray {
+        let _ = window.hide();
+    } else {
+        // Linux desktop environments do not uniformly expose a tray host;
+        // a normal taskbar/dock minimization is always recoverable.
+        let _ = window.minimize();
+    }
+}
+
+fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<TrayUi> {
+    let status = MenuItemBuilder::with_id("tray_status", reachability_text(INITIAL_STATUS.reachability))
+        .enabled(false)
+        .build(app)?;
+    let show = MenuItemBuilder::with_id("tray_show", "Show Pidailey").build(app)?;
+    let hide_label = if cfg!(target_os = "linux") { "Minimize" } else { "Hide to tray" };
+    let hide = MenuItemBuilder::with_id("tray_hide", hide_label).build(app)?;
+    let workflow = MenuItemBuilder::with_id("tray_workflow", "Open Workflow").build(app)?;
+    let console = MenuItemBuilder::with_id("tray_console", "Open Console").build(app)?;
+    let refresh = MenuItemBuilder::with_id("tray_refresh", refresh_text(false)).build(app)?;
+    let browser = MenuItemBuilder::with_id("tray_browser", "Open in browser").build(app)?;
+    let quit = MenuItemBuilder::with_id("tray_quit", "Quit Pidailey").build(app)?;
+    let menu = MenuBuilder::new(app)
+        .item(&status)
+        .separator()
+        .item(&show)
+        .item(&hide)
+        .separator()
+        .item(&workflow)
+        .item(&console)
+        .item(&refresh)
+        .item(&browser)
+        .separator()
+        .item(&quit)
+        .build()?;
+
+    let builder = TrayIconBuilder::with_id("pidailey-status")
+        .icon(tray_image(Reachability::Unknown)?)
+        .tooltip(title(INITIAL_STATUS))
+        .menu(&menu)
+        .on_tray_icon_event(move |tray, event| {
+            // On Linux tray click events are not emitted by default. The tray
+            // menu is the supported restore path. macOS left click keeps the
+            // ordinary menu; on Windows left click restores the window.
+            if cfg!(target_os = "windows") && matches!(event,
+                TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
+                | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }) {
+                if let Some(window) = tray.app_handle().get_webview_window("main") {
+                    show_window(&window);
+                    wake(&monitor_slot);
+                }
+            }
+        });
+    #[cfg(target_os = "windows")]
+    let builder = builder.show_menu_on_left_click(false);
+    let icon = builder.build(app)?;
+    Ok(TrayUi { icon, refresh, status })
+}
+
+fn main() {
+    let app = tauri::Builder::default()
+        .setup(|app| {
+            let state = ShellState::new();
+            let current_status = Arc::new(Mutex::new(INITIAL_STATUS));
+            let pending_load = Arc::new(Mutex::new(None::<Service>));
+            let monitor_slot: MonitorSlot = Arc::new(Mutex::new(None));
+            let ui_slot = Arc::new(Mutex::new(None::<Indicator>));
+            let navigation_ui = ui_slot.clone();
+            let status = MenuItemBuilder::with_id("status", reachability_text(INITIAL_STATUS.reachability))
+                .enabled(false)
+                .build(app)?;
+            let workflow = MenuItemBuilder::with_id("workflow", "Workflow")
+                .accelerator("CmdOrCtrl+1").build(app)?;
+            let console = MenuItemBuilder::with_id("console", "Console")
+                .accelerator("CmdOrCtrl+2").build(app)?;
+            let refresh = MenuItemBuilder::with_id("refresh", refresh_text(false))
+                .accelerator("CmdOrCtrl+R").build(app)?;
+            let browser = MenuItemBuilder::with_id("browser", "Open in browser")
+                .accelerator("CmdOrCtrl+Shift+O").build(app)?;
+            let hide = MenuItemBuilder::with_id("hide", "Minimize")
+                .accelerator("CmdOrCtrl+Shift+H").build(app)?;
+            let quit = MenuItemBuilder::with_id("quit_app", "Quit Pidailey")
+                .accelerator("CmdOrCtrl+Q").build(app)?;
+            let workspace_menu = SubmenuBuilder::new(app, "Pidailey")
+                .item(&status)
+                .separator()
+                .item(&workflow).item(&console)
+                .separator()
+                .item(&refresh).item(&browser)
+                .separator()
+                .item(&hide).item(&quit)
+                .build()?;
+            // Undo/redo predefined roles are macOS-only in Tauri.
+            let edit_menu = SubmenuBuilder::new(app, "Edit");
+            #[cfg(target_os = "macos")]
+            let edit_menu = edit_menu.undo().redo().separator();
+            let edit_menu = edit_menu.cut().copy().paste().select_all().build()?;
+            app.set_menu(MenuBuilder::new(app).item(&workspace_menu).item(&edit_menu).build()?)?;
+
+            let navigation_state = state.clone();
+            let popup_state = state.clone();
+            let title_status = current_status.clone();
+            let load_pending = pending_load.clone();
+            let load_monitor = monitor_slot.clone();
+            let navigation_monitor = monitor_slot.clone();
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(Service::Workflow.url()))
+                .title(title(INITIAL_STATUS))
+                .inner_size(1280.0, 800.0)
+                .min_inner_size(620.0, 430.0)
+                .theme(Some(Theme::Dark))
+                .devtools(false)
+                // Keep ordinary website file inputs and drag/drop behavior. No
+                // native file APIs, plugins or JS bridge commands are registered.
+                .disable_drag_drop_handler()
+                .on_navigation(move |url| {
+                    if let Some(service) = Service::from_url(url) {
+                        if navigation_state.selected() != service {
+                            navigation_state.select(service);
+                            if let Some(ui) = navigation_ui.lock().ok().and_then(|value| value.clone()) {
+                                ui.origin_changed();
+                            }
+                        }
+                        wake(&navigation_monitor);
+                        true
+                    } else {
+                        navigation_state.open_external(url, false);
+                        false
+                    }
+                })
+                .on_new_window(move |url, _| {
+                    popup_state.open_external(&url, true);
+                    NewWindowResponse::Deny
+                })
+                .on_page_load(move |_window, payload| {
+                    wake(&load_monitor);
+                    if payload.event() != PageLoadEvent::Finished { return }
+                    let Some(service) = Service::from_url(payload.url()) else { return };
+                    let Ok(mut pending) = load_pending.lock() else { return };
+                    if *pending != Some(service) { return }
+                    *pending = None;
+                    drop(pending);
+                    if let Some(monitor) = load_monitor.lock().ok().and_then(|value| value.clone()) {
+                        monitor.mark_refreshed();
+                    }
+                })
+                .on_document_title_changed(move |window, _| {
+                    let status = title_status.lock().map(|value| *value).unwrap_or(INITIAL_STATUS);
+                    let _ = window.set_title(&title(status));
+                })
+                .build()?;
+
+            // Some Linux desktop environments lack a visible status notifier
+            // host even if AppIndicator construction succeeds. Never make the
+            // last window unreachable in such an environment. A tray creation
+            // error on any platform leaves an ordinary app window and Quit.
+            let tray = build_tray(app, monitor_slot.clone()).ok();
+            let can_hide_to_tray = tray.is_some() && !cfg!(target_os = "linux");
+            if can_hide_to_tray { let _ = hide.set_text("Hide to tray"); }
+            let ui = Indicator {
+                window: window.clone(),
+                current: current_status,
+                visibility_epoch: Arc::new(AtomicU64::new(0)),
+                refresh,
+                status,
+                tray,
+            };
+            if let Ok(mut slot) = ui_slot.lock() { *slot = Some(ui.clone()); }
+            let monitor_ui = ui.clone();
+            let monitor_state = state.clone();
+            let monitor_window = window.clone();
+            let monitor = updates::start(window.clone(), move |status| {
+                if monitor_window.url().ok().and_then(|url| Service::from_url(&url)) == Some(monitor_state.selected()) {
+                    monitor_ui.publish(status);
+                }
+            });
+            if let Ok(mut slot) = monitor_slot.lock() { *slot = Some(monitor); }
+            let quitting = Arc::new(AtomicBool::new(false));
+            let close_quitting = quitting.clone();
+            let event_window = window.clone();
+            let event_ui = ui.clone();
+            let event_state = state.clone();
+            let event_monitor = monitor_slot.clone();
+            window.on_window_event(move |event| {
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        if can_hide_to_tray && !close_quitting.load(Ordering::Acquire) {
+                            api.prevent_close();
+                            event_state.active.store(false, Ordering::Release);
+                            event_ui.pause();
+                            hide_window(&event_window, true);
+                            wake(&event_monitor);
+                        }
+                    }
+                    WindowEvent::Focused(false) => {
+                        event_state.active.store(false, Ordering::Release);
+                        event_ui.pause();
+                        wake(&event_monitor);
+                    }
+                    WindowEvent::Focused(true) | WindowEvent::Resized(_) => {
+                        event_state.active.store(is_foreground(&event_window), Ordering::Release);
+                        event_ui.visibility_changed();
+                        wake(&event_monitor);
+                    }
+                    _ => {}
+                }
+            });
+
+            // The native menu and tray menu use unique IDs and a single handler.
+            // Explicit tray actions restore the real existing webview (no reload
+            // on Show/Hide), and only explicit Refresh reloads the current page.
+            app.on_menu_event(move |handle, event| {
+                let Some(window) = handle.get_webview_window("main") else { return };
+                let id = event.id().as_ref();
+                match id {
+                    "workflow" | "console" | "tray_workflow" | "tray_console" => {
+                        show_window(&window);
+                        let service = if matches!(id, "workflow" | "tray_workflow") { Service::Workflow } else { Service::Console };
+                        if window.url().ok().and_then(|url| Service::from_url(&url)) != Some(service) {
+                            ui.origin_changed();
+                            if let Ok(mut pending) = pending_load.lock() { *pending = Some(service); }
+                            if window.navigate(service.url()).is_err() {
+                                if let Ok(mut pending) = pending_load.lock() { *pending = None; }
+                            }
+                        }
+                        wake(&monitor_slot);
+                    }
+                    "refresh" | "tray_refresh" => {
+                        show_window(&window);
+                        if let Some(service) = window.url().ok().and_then(|url| Service::from_url(&url)) {
+                            if let Ok(mut pending) = pending_load.lock() { *pending = Some(service); }
+                            if window.reload().is_err() {
+                                if let Ok(mut pending) = pending_load.lock() { *pending = None; }
+                            }
+                        }
+                    }
+                    "browser" | "tray_browser" => {
+                        // Start from a stable root. Browser authentication is
+                        // independent; never export an OAuth callback or cookies.
+                        browser_open(&state.selected().url());
+                    }
+                    "tray_show" => {
+                        show_window(&window);
+                        ui.visibility_changed();
+                        wake(&monitor_slot);
+                    }
+                    "hide" | "tray_hide" => {
+                        state.active.store(false, Ordering::Release);
+                        ui.pause();
+                        hide_window(&window, can_hide_to_tray);
+                        wake(&monitor_slot);
+                    }
+                    "quit_app" | "tray_quit" => {
+                        quitting.store(true, Ordering::Release);
+                        handle.exit(0);
+                    }
+                    _ => {}
+                }
+            });
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("Pidailey Desktop could not start");
+    app.run(|_handle, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = _event {
+            if let Some(window) = _handle.get_webview_window("main") { show_window(&window); }
+        }
+    });
+}

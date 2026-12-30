@@ -1,0 +1,128 @@
+diff --git a/console/scripts/test-monitor-acl.mjs b/console/scripts/test-monitor-acl.mjs
+index 73f7486..7a855fb 100644
+--- a/console/scripts/test-monitor-acl.mjs
++++ b/console/scripts/test-monitor-acl.mjs
+@@ -35,9 +35,22 @@ const view=async cookie=>{const res=await call('/api/dashboard','GET',undefined,
+ const originalFetch=globalThis.fetch;globalThis.fetch=async()=>{throw Error('No live provider calls in fixture')};
+ try{
+  const a=await login(A),b=await login(B),c=await login(C);
+- const health=await call('/healthz');assert.equal(health.status,200);assert.equal(await health.text(),'ok\n');assert.match(health.headers.get('cache-control'),/no-store/);
+- const head=await call('/healthz','HEAD');assert.equal(head.status,200);assert.equal(await head.text(),'');
+- assert.equal((await call('/healthz?anything=1')).status,404);assert.equal((await call('/healthz','POST')).status,404);
++ // Public health/revision check must not consult any binding or telemetry,
++ // regardless of cookies or caller; it exposes only an immutable UI digest.
++ const noBindings=new Proxy({},{get(_,name){throw Error('healthz accessed '+String(name))}});
++ const noTelemetry={waitUntil(){throw Error('healthz emitted telemetry')}};
++ const header='x-pidailey-ui-revision';let revision;
++ for(const method of ['GET','HEAD','GET']){
++  const r=await worker.fetch(new Request(base+'/healthz',{method}),noBindings,noTelemetry);
++  assert.equal(r.status,200);assert.equal(await r.text(),method==='GET'?'ok\n':'');
++  assert.match(r.headers.get('cache-control'),/no-store/);assert.equal(r.headers.get('set-cookie'),null);
++  assert.match(r.headers.get(header),/^[a-f0-9]{64}$/);
++  if(revision)assert.equal(r.headers.get(header),revision);revision=r.headers.get(header);
++ }
++ for(const [url,method] of [[base+'/healthz?anything=1','GET'],[base+'/healthz','POST'],['https://unrelated.test/healthz','HEAD']]){
++  const r=await worker.fetch(new Request(url,{method}),noBindings,noTelemetry);
++  assert.equal(r.status,404);assert.equal(r.headers.get(header),null);
++ }
+  assert.equal((await call('/api/uptime-monitor')).status,401);
+  assert.equal((await call('/api/uptime-monitor','GET',undefined,a)).status,403);
+  const ownerUptime=await call('/api/uptime-monitor','GET',undefined,ownerCookie);assert.equal(ownerUptime.status,200);assert.equal((await ownerUptime.json()).status,'unavailable');
+diff --git a/console/worker/index.js b/console/worker/index.js
+index e78c148..744cd29 100644
+--- a/console/worker/index.js
++++ b/console/worker/index.js
+@@ -1,6 +1,9 @@
+ import {managedDriveGuard,driveIdentityFresh} from './monitor.js';
+ import {monitoredFetch} from './monitoring.js';
+ import {visitPage,visitAsset} from './visit-analytics.js';
++import {page as studioPage,manifest as studioManifest,sw as studioSw} from './studio-page.js';
++import {client as studioClient,lockClient as studioLockClient} from './studio-client.js';
++import {icon,iconPng,logoPng,icon512} from './studio-assets.js';
+ // Independent hosting: one private owner access key, no third-party login.
+ // Only the trusted Cloudflare D1 management connector can queue sync snapshots.
+ import {resolveConsoleActor,canViewTechnical,canChange,requiresStepup,createStepup,consumeStepup,recoverOwnerKey,sameConsoleActor,pruneExpiredSessions,pruneStepup,pruneExpiredRateBuckets,cancelInvalidDelegatedRequests} from './console-roles.js';
+@@ -137,6 +140,15 @@ form.addEventListener('submit',async e=>{e.preventDefault();if(!beginAuth())retu
+ resumeRememberedCookie();
+ `;
+ 
++// Compute once per isolate, using only immutable shipped UI bytes. The
++// authenticated shell is static source; account/request data is never hashed.
++let uiRevision;
++async function getUIRevision(){
++ return uiRevision??=await hash(JSON.stringify([
++  keyPage,keyJs,studioPage,studioClient,studioLockClient,studioManifest,studioSw,icon,iconPng,logoPng,icon512
++ ]));
++}
++
+ async function session(req,db){const cookies=(req.headers.get('cookie')||'').split(';').map(x=>x.trim());const raw=cookies.find(x=>x.startsWith(COOKIE+'='))?.slice(COOKIE.length+1);if(!valid(raw))return null;const id=await hash(raw);return (await db.prepare('SELECT id FROM owner_sessions WHERE id=? AND expires>?').bind(id,now()).first())?.id||null}
+ async function bearerSession(req,db){const a=req.headers.get('authorization')||'';if(!a.startsWith('Bearer ')||!valid(a.slice(7)))return null;const id=await hash('pages:'+a.slice(7));return (await db.prepare('SELECT id FROM owner_sessions WHERE id=? AND expires>?').bind(id,now()).first())?.id||null}
+ async function noteSession(db,req,scope,id,login=false){try{await recordSessionInfo(db,req,scope,id,{login})}catch{/* Optional metadata must not block authentication. */}}
+@@ -1104,7 +1116,7 @@ async function handleRequest(req,env,ctx){
+    // database/provider checks or state changes. Support HTTP monitor HEAD too.
+    if(path==='/healthz'){
+     if(url.origin!==CONSOLE_BROWSER_ORIGIN||url.search||!['GET','HEAD'].includes(req.method))return json({error:'Not found'},404);
+-    return new Response(req.method==='HEAD'?null:'ok\n',{status:200,headers:{...headers,'content-type':'text/plain;charset=utf-8'}});
++    return new Response(req.method==='HEAD'?null:'ok\n',{status:200,headers:{...headers,'content-type':'text/plain;charset=utf-8','X-Pidailey-UI-Revision':await getUIRevision()}});
+    }
+ 
+    if(path==='/discord-privacy.html')return discordPrivacy(req);
+@@ -1255,7 +1267,7 @@ async function handleRequest(req,env,ctx){
+  }
+ 
+ export default {
+- async fetch(req,env,ctx){return monitoredFetch(handleRequest,req,env,ctx)},
++ async fetch(req,env,ctx){return new URL(req.url).pathname==='/healthz'?handleRequest(req,env,ctx):monitoredFetch(handleRequest,req,env,ctx)},
+  async scheduled(controller,env,ctx){ctx.waitUntil((async()=>{const t=new Date(controller.scheduledTime||Date.now());if(t.getUTCHours()===0&&t.getUTCMinutes()===0){try{await pruneExpiredSessions(env.DB)}catch{}try{await pruneSessionInfo(env.DB)}catch{}try{await pruneStepup(env.DB);await pruneExpiredRateBuckets(env.DB,t.getTime())}catch{}try{await pruneNoticeData(env.DB)}catch{}try{await pruneNativeSyncHistory(env.DB,t.getTime())}catch{}}if(t.getUTCMinutes()%30===0){try{await refreshWorkflowKeyMembership(env)}catch{}try{await reconcileRegisteredWorkflowOwnerRoles(env)}catch{}try{await pruneRetiredWorkflowGenerations(env.DB,env.WORKFLOW_DB)}catch{}const quota=await quotaStatus(env.DB);await queueNative(env,['near_limit','exhausted'].includes(quota.status)?['github']:['github','drive','cloudflare'],Math.floor(t.getTime()/120000));}else if(env.GITHUB_READ_TOKEN&&t.getUTCMinutes()%10===0){await queueNative(env,['github'],Math.floor(t.getTime()/120000));}try{await resumePendingServer(env)}catch{}try{await runDriveEnrollmentSchedule(env,t.getTime())}catch{}try{await cancelInvalidDelegatedRequests(env.DB)}catch{}if(await cronInboxWorkDue(env))await processInbox(env,true)})())}
+ };
+ export {processInbox,githubRuns,githubSnapshot,driveUi};
+diff --git a/portal/tests/test-portal.mjs b/portal/tests/test-portal.mjs
+index 2ac7e33..d7f30f7 100644
+--- a/portal/tests/test-portal.mjs
++++ b/portal/tests/test-portal.mjs
+@@ -20,7 +20,24 @@ await import('./test-composio-drive-webhook.mjs');
+ await import('./test-key-registration.mjs');
+ const origin='https://workflow.example.test',consoleOrigin='https://console.pidailey.workers.dev';
+ // Public monitor endpoint intentionally has no database/account dependency.
+-{const env={WORKFLOW_ORIGIN:origin,get WORKFLOW_DB(){throw Error('healthz must not access database')},get SENTRY_DSN(){throw Error('healthz must not emit telemetry')}};for(const method of ['GET','HEAD']){const r=await portal.fetch(new Request(origin+'/healthz',{method}),env);assert.equal(r.status,200);assert.equal(r.headers.get('cache-control'),'no-store');assert.equal(await r.text(),method==='GET'?'ok':'')}for(const [url,method] of [[origin+'/healthz?x=1','GET'],[origin+'/healthz','POST'],['https://unrelated.test/healthz','GET']])assert.equal((await portal.fetch(new Request(url,{method}),env)).status,404);assert.equal((await portal.fetch(new Request('https://workflow.pidailey.workers.dev/healthz'),{})).status,200);}
++{
++ const env={WORKFLOW_ORIGIN:origin,get WORKFLOW_DB(){throw Error('healthz must not access database')},get SENTRY_DSN(){throw Error('healthz must not emit telemetry')}};
++ const header='x-pidailey-ui-revision',ctx={waitUntil(){throw Error('healthz must not emit telemetry')}};
++ let revision;
++ for(const method of ['GET','HEAD','GET']){
++  const r=await portal.fetch(new Request(origin+'/healthz',{method}),env,ctx);
++  assert.equal(r.status,200);assert.equal(r.headers.get('cache-control'),'no-store');
++  assert.equal(await r.text(),method==='GET'?'ok':'');assert.equal(r.headers.get('set-cookie'),null);
++  assert.match(r.headers.get(header),/^[a-f0-9]{64}$/);
++  if(revision)assert.equal(r.headers.get(header),revision);revision=r.headers.get(header);
++ }
++ for(const [url,method] of [[origin+'/healthz?x=1','GET'],[origin+'/healthz','POST'],['https://unrelated.test/healthz','GET']]){
++  const r=await portal.fetch(new Request(url,{method}),env,ctx);
++  assert.equal(r.status,404);assert.equal(r.headers.get(header),null);
++ }
++ const liveOrigin=await portal.fetch(new Request('https://workflow.pidailey.workers.dev/healthz'),{});
++ assert.equal(liveOrigin.status,200);assert.equal(liveOrigin.headers.get(header),revision);
++}
+ 
+ function binding(raw){return {prepare(sql){const make=(params=[])=>({bind(...p){return make(p)},first:async()=>raw.prepare(sql).get(...params)??null,all:async()=>({results:raw.prepare(sql).all(...params)}),run:async()=>({success:true,meta:{changes:Number(raw.prepare(sql).run(...params).changes)}}),_run:()=>({success:true,meta:{changes:Number(raw.prepare(sql).run(...params).changes)}})});return make()},async batch(stmts){raw.exec('BEGIN');try{let out=[];for(let s of stmts)out.push(s._run());raw.exec('COMMIT');return out}catch(e){raw.exec('ROLLBACK');throw e}}}}
+ const praw=new DatabaseSync(':memory:');for(const f of readdirSync(new URL('../migrations/',import.meta.url)).sort())praw.exec(readFileSync(new URL('../migrations/'+f,import.meta.url),'utf8'));const pDB=binding(praw);
+diff --git a/portal/worker/index.js b/portal/worker/index.js
+index e2a25ca..6849310 100644
+--- a/portal/worker/index.js
++++ b/portal/worker/index.js
+@@ -34,8 +34,14 @@ const heifLicense=asset('avatar-heif-license.txt',HEIF_LICENSE_NOTICE,'text/plai
+ function decoderAsset(req,a,immutable=false){const r=publicAsset(req,a,immutable);const h=new Headers(r.headers);h.set('content-security-policy',"default-src 'none'; script-src 'self'; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'");return new Response(r.body,{status:r.status,headers:h})}
+ 
+ function portalPage(html){return html.replace('href="/style.css"','href="'+assetPath(styleAsset)+'"').replace('src="/app.js"','src="'+assetPath(appAsset)+'"')}
++// The desktop monitor sees only a deterministic digest of shipped UI bytes,
++// never private data or the current (possibly not yet deployed) GitHub head.
++const uiRevision=createHash('sha256').update(JSON.stringify([
++ portalPage(page),styleAsset.hash,appAsset.hash,brandPng,heifLibrary.hash,heifWorker.hash,heifLicense.hash,
++ socialOAuthCallbackPage,socialOAuthCallbackScript,socialOAuthCallbackCss
++])).digest('hex');
+ function publicAsset(req,a,immutable){const etag='"'+a.hash+'"',headers={...security,'content-type':a.type,'cache-control':immutable?'public,max-age=31536000,immutable':'public,max-age=0,must-revalidate',etag};return req.headers.get('if-none-match')===etag?new Response(null,{status:304,headers}):new Response(a.body,{headers})}
+-async function handleRequest(req,env,ctx){try{const u=new URL(req.url),p=u.pathname,m=req.method;if(env.WORKFLOW_ORIGIN&&u.origin!==env.WORKFLOW_ORIGIN)return json({error:'Not found'},404);if(p==='/healthz'){if(u.origin!==(env.WORKFLOW_ORIGIN||'https://workflow.pidailey.workers.dev')||req.url!==u.origin+'/healthz'||!['GET','HEAD'].includes(m))return json({error:'Not found'},404);return new Response(m==='HEAD'?null:'ok',{status:200,headers:{...security,'content-type':'text/plain;charset=utf-8'}})}if(p===HOOK_PATH)return await handleDriveHook(req,env,ctx);if(p==='/api/social-link/callback'||p==='/social-link-callback.css'||p==='/social-link-callback.js'){
++async function handleRequest(req,env,ctx){try{const u=new URL(req.url),p=u.pathname,m=req.method;if(env.WORKFLOW_ORIGIN&&u.origin!==env.WORKFLOW_ORIGIN)return json({error:'Not found'},404);if(p==='/healthz'){if(u.origin!==(env.WORKFLOW_ORIGIN||'https://workflow.pidailey.workers.dev')||req.url!==u.origin+'/healthz'||!['GET','HEAD'].includes(m))return json({error:'Not found'},404);return new Response(m==='HEAD'?null:'ok',{status:200,headers:{...security,'content-type':'text/plain;charset=utf-8','X-Pidailey-UI-Revision':uiRevision}})}if(p===HOOK_PATH)return await handleDriveHook(req,env,ctx);if(p==='/api/social-link/callback'||p==='/social-link-callback.css'||p==='/social-link-callback.js'){
+  if(!socialLinkConfigured(env)||m!=='GET'||u.hash)return json({error:'Not found'},404);
+  if(p==='/api/social-link/callback'){if(u.search.length>8192)return json({error:'Not found'},404);return new Response(socialOAuthCallbackPage,{headers:{...security,'content-type':'text/html;charset=utf-8'}})}
+  if(u.search)return json({error:'Not found'},404);

@@ -1,0 +1,146 @@
+name: Build Pidailey desktop installers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pidailey-desktop-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            extensions: .exe
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            bundles: dmg
+            extensions: .dmg
+          - platform: macos-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            bundles: dmg
+            extensions: .dmg
+          - platform: linux-x64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
+            extensions: .deb,.AppImage
+
+    env:
+      CI: 'true'
+      CARGO_TERM_COLOR: always
+      RUST_VERSION: '1.101.0'
+      RUST_TARGET: ${{ matrix.target }}
+      BUNDLE_TYPES: ${{ matrix.bundles }}
+      INSTALLER_EXTENSIONS: ${{ matrix.extensions }}
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+      TAURI_LINUX_AYATANA_APPINDICATOR: '1'
+
+    steps:
+      - name: Check out isolated desktop source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential curl file libwebkit2gtk-4.1-dev libssl-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev patchelf libfuse2
+
+      - name: Set up pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add "$RUST_TARGET"
+          rustc --version
+          cargo --version
+
+      - name: Install exact desktop CLI
+        run: npm ci
+
+      - name: Validate desktop package and configuration
+        run: npm test
+
+      - name: Run Rust unit tests
+        shell: bash
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target "$RUST_TARGET"
+
+      - name: Build native installer
+        shell: bash
+        run: npm run build -- --ci --target "$RUST_TARGET" --bundles "$BUNDLE_TYPES" -- --locked
+
+      - name: Verify dependency lockfiles remain unchanged
+        shell: bash
+        run: git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
+
+      - name: Collect and hash installers
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { mkdirSync, readdirSync, copyFileSync, readFileSync, writeFileSync } from 'node:fs';
+          import { resolve, basename, extname, join } from 'node:path';
+          import { createHash } from 'node:crypto';
+          const source = resolve('src-tauri/target', process.env.RUST_TARGET, 'release/bundle');
+          const destination = resolve('desktop-installers');
+          const expected = process.env.INSTALLER_EXTENSIONS.split(',');
+          const observed = new Set();
+          const checksums = [];
+          const names = new Set();
+          mkdirSync(destination, { recursive: true });
+          function walk(directory) {
+            for (const item of readdirSync(directory, { withFileTypes: true })) {
+              const file = join(directory, item.name);
+              if (item.isDirectory()) {
+                walk(file);
+              } else if (item.isFile() && expected.includes(extname(item.name))) {
+                const name = basename(file);
+                if (names.has(name)) throw new Error('Duplicate installer filename: ' + name);
+                names.add(name);
+                observed.add(extname(name));
+                const target = join(destination, name);
+                copyFileSync(file, target);
+                checksums.push(createHash('sha256').update(readFileSync(target)).digest('hex') + '  ' + name);
+              }
+            }
+          }
+          walk(source);
+          for (const extension of expected) {
+            if (!observed.has(extension)) throw new Error('Missing installer: ' + extension);
+          }
+          writeFileSync(join(destination, 'SHA256SUMS.txt'), checksums.sort().join('\n') + '\n');
+          JS
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pidailey-${{ matrix.platform }}-${{ github.sha }}
+          path: desktop-installers/
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true

@@ -1,0 +1,189 @@
+// Static regression guards for the desktop trust and distribution boundary.
+// Native Rust tests cover actual URL/state behavior; these checks deliberately
+// do not claim to execute the WebView, authentication or OS installers.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { resolve, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const read = name => readFileSync(join(root, name), 'utf8');
+const json = name => JSON.parse(read(name));
+const config = json('src-tauri/tauri.conf.json');
+const pkg = json('package.json');
+const lock = json('package-lock.json');
+const manifest = read('src-tauri/Cargo.toml');
+
+function filesUnder(path) {
+  if (!existsSync(path)) return [];
+  return readdirSync(path, { withFileTypes: true }).flatMap(entry => {
+    const child = join(path, entry.name);
+    return entry.isDirectory() ? filesUnder(child) : [child];
+  });
+}
+
+test('the packaged desktop window exposes no privileged remote capability', () => {
+  assert.equal(config.app.withGlobalTauri, false);
+  assert.deepEqual(config.app.security.capabilities, []);
+  // Tauri can discover capability files automatically. The empty config array
+  // alone is insufficient if one of those files is subsequently introduced.
+  assert.equal(filesUnder(join(root, 'src-tauri/capabilities')).length, 0);
+  assert.equal(config.app.security.assetProtocol?.enable ?? false, false);
+  assert.deepEqual(config.plugins ?? {}, {});
+  assert.equal(config.app.security.dangerousDisableAssetCspModification ?? false, false);
+
+  const sources = filesUnder(join(root, 'src-tauri/src'))
+    .filter(path => path.endsWith('.rs'))
+    .map(path => readFileSync(path, 'utf8'))
+    .join('\n');
+  assert.doesNotMatch(sources, /\.(?:invoke_handler|initialization_script|plugin)\s*\(/);
+  assert.doesNotMatch(sources, /#\[tauri::command\]/);
+  assert.doesNotMatch(manifest, /^tauri-plugin-[\w-]+\s*=/mu);
+});
+
+test('the native window opens the original fixed live origins and denies popups', () => {
+  const main = read('src-tauri/src/main.rs');
+  const policy = read('src-tauri/src/shell_policy.rs');
+  const updater = read('src-tauri/src/updates.rs');
+  for (const name of ['workflow', 'console']) {
+    const domain = `${name}.pidailey.workers.dev`;
+    assert.ok(policy.includes(`https://${domain}/`), `shell policy fixes ${domain}`);
+    assert.ok(updater.includes(`https://${domain}`), `monitor fixes ${domain}`);
+  }
+  // Native navigation is routed through exact host/HTTPS checks, not a
+  // substring match or open arbitrary URL input. Native popups are denied.
+  assert.match(policy, /match\s+url\.host_str\(\)\?/);
+  assert.match(policy, /url\.scheme\(\)\s*==\s*"https"/);
+  assert.match(policy, /url\.port_or_known_default\(\)\s*==\s*Some\(443\)/);
+  assert.match(main, /WebviewUrl::External\(/);
+  assert.match(main, /\.on_navigation\(/);
+  assert.match(main, /\.on_new_window\(/);
+  assert.match(main, /NewWindowResponse::Deny/);
+  assert.match(main, /\.devtools\(false\)/);
+  assert.match(policy, /is_authorization_navigation/);
+  assert.match(main, /browser_open\(&state\.selected\(\)\.url\(\)\)/);
+});
+
+test('local fallback is static and has no credential forms or remote script', () => {
+  assert.equal(config.build.devUrl, undefined);
+  assert.equal(config.app.security.csp.split(';').map(v => v.trim()).includes("default-src 'none'"), true);
+  assert.doesNotMatch(config.app.security.csp, /unsafe-eval|unsafe-inline|https?:\/\//i);
+  const frontendDir = resolve(root, 'src-tauri', config.build.frontendDist);
+  const page = readFileSync(join(frontendDir, 'index.html'), 'utf8');
+  assert.doesNotMatch(page, /<(?:script|iframe|form|input)\b/i);
+  assert.doesNotMatch(page, /\b(?:src|href)\s*=\s*["']https?:/i);
+});
+
+test('package, native manifest and lock are consistently pinned with desktop icons', () => {
+  assert.equal(config.version, pkg.version);
+  assert.equal(lock.version, pkg.version);
+  assert.equal(lock.packages[''].version, pkg.version);
+  assert.equal(manifest.match(/^version\s*=\s*"([^"]+)"$/m)?.[1], pkg.version);
+  assert.equal(pkg.private, true);
+  assert.match(manifest, /^publish\s*=\s*false$/m);
+  const cli = pkg.devDependencies['@tauri-apps/cli'];
+  assert.match(cli, /^\d+\.\d+\.\d+$/);
+  assert.equal(lock.packages['node_modules/@tauri-apps/cli'].version, cli);
+  assert.ok(lock.packages['node_modules/@tauri-apps/cli'].integrity);
+  assert.match(manifest, /^tauri\s*=\s*(?:"=\d+\.\d+\.\d+"|\{\s*version\s*=\s*"=\d+\.\d+\.\d+"[^\n]*\})$/m);
+  assert.equal(config.bundle.active, true);
+  for (const icon of config.bundle.icon) {
+    assert.ok(statSync(resolve(root, 'src-tauri', icon)).size > 0, icon);
+  }
+  assert.ok(config.bundle.icon.some(path => path.endsWith('.ico')));
+  assert.ok(config.bundle.icon.some(path => path.endsWith('.icns')));
+});
+
+test('deployment checks use bounded, credential-free foreground transport', () => {
+  const updater = read('src-tauri/src/updates.rs');
+  const interval = Number(updater.match(/CHECK_INTERVAL:\s*Duration\s*=\s*Duration::from_secs\((\d+)\)/)?.[1]);
+  assert.ok(interval >= 30 && interval < 120, 'foreground check has a bounded low-frequency interval');
+  assert.match(updater, /\.begin_poll\(Instant::now\(\),\s*interval\)/);
+  assert.match(updater, /\.redirect\(Policy::none\(\)\)/);
+  assert.match(updater, /\.timeout\(REQUEST_TIMEOUT\)/);
+  assert.match(updater, /\.head\(format!\("\{origin\}\/healthz"\)\)/);
+  assert.match(updater, /x-pidailey-ui-revision/);
+  assert.match(updater, /Reachability::Connected/);
+  assert.match(updater, /Reachability::Unreachable/);
+  assert.match(updater, /Reachability::Paused/);
+  assert.match(updater, /record_health\(result\.reachability,\s*still_active\)/);
+  assert.match(updater, /Condvar/);
+  assert.match(updater, /RESUME_MIN_INTERVAL/);
+  assert.match(updater, /signal\.wait\(wake_generation/);
+  assert.match(updater, /\.take\(ROOT_LIMIT\s*\+\s*1\)/);
+  assert.match(updater, /window\.is_visible\(\)/);
+  assert.match(updater, /window\.is_focused\(\)/);
+  assert.match(updater, /window\.is_minimized\(\)/);
+  assert.match(updater, /still_foreground\(\)/);
+  assert.match(updater, /allow_fallback\s*&&\s*still_foreground\(\)/);
+  assert.doesNotMatch(updater, /\.reload\s*\(|\.navigate\s*\(|\.eval\s*\(/);
+  assert.doesNotMatch(updater, /\.(?:basic_auth|bearer_auth|cookie_store)\s*\(/);
+  const reqwest = manifest.match(/^reqwest\s*=\s*\{[^\n]+\}/m)?.[0];
+  assert.ok(reqwest);
+  assert.match(reqwest, /default-features\s*=\s*false/);
+  assert.match(reqwest, /"blocking"/);
+  assert.match(reqwest, /"rustls-tls"/);
+  assert.doesNotMatch(reqwest, /"cookies"/);
+});
+
+test('CI only builds local desktop packages and uploads scoped artifacts', () => {
+  const source = read('.github/workflows/desktop-build.yml');
+  assert.match(source, /^permissions:\s*(?:\n[ \t]+contents:\s*read|\{\s*contents:\s*read\s*\})/m);
+  assert.doesNotMatch(source, /^\s*\w[\w-]*:\s*(?:write-all|write)\s*(?:#.*)?$/m);
+  assert.doesNotMatch(source, /\bwrangler\b|\bpypi\b|\bgh\s+release\s+create\b|\bactions\/deploy-pages\b|\bsoftprops\/action-gh-release\b/);
+  assert.match(source, /\bworkflow_dispatch:/);
+  assert.match(source, /\bnpm\s+ci\b/);
+  assert.match(source, /\bcargo\s+test\b/);
+  assert.match(source, /actions\/upload-artifact@/);
+  assert.match(source, /ubuntu|linux/i);
+  assert.match(source, /windows/i);
+  assert.match(source, /macos/i);
+  assert.match(source, /src-tauri\/target[^\n]*bundle/);
+  assert.match(source, /^\s*path:\s*["']?desktop-installers\/?["']?\s*$/m);
+  assert.match(source, /SHA256SUMS/);
+  assert.match(source, /persist-credentials:\s*false/);
+  assert.match(source, /if-no-files-found:\s*error/);
+  assert.doesNotMatch(source, /\$\{\{\s*secrets\./);
+  assert.doesNotMatch(source, /^\s*path:\s*["']?\.\/?["']?\s*$/m);
+});
+
+
+
+test('release is a distinct, manually authorized checksum-verified publishing lane', () => {
+  const source = read('.github/workflows/desktop-release.yml');
+  assert.match(source, /^on:\s*\n\s+workflow_dispatch:/m);
+  assert.doesNotMatch(source, /^\s*(?:push|pull_request|schedule):/m);
+  assert.match(source, /^permissions:\s*\{\s*\}\s*$/m);
+  // The single release job may read Actions and write release contents.
+  assert.match(source, /^\s+permissions:\s*\n\s+actions:\s*read\s*\n\s+contents:\s*write\s*$/m);
+  assert.deepEqual(
+    [...source.matchAll(/^\s*([\w-]+):\s*write\s*$/gm)].map(match => match[1]),
+    ['contents'],
+  );
+  assert.doesNotMatch(source, /\bwrite-all\b|\bwrangler\b|\bpypi\b|\bactions\/deploy-pages\b/);
+  assert.match(source, /\bgithub\.repository\s*==\s*'pidailey\/pidailey-desktop'/);
+  assert.match(source, /\bgithub\.ref\s*==\s*'refs\/heads\/main'/);
+  assert.match(source, /\bbuild_run_id:/);
+  assert.match(source, /\bexpected_commit_sha:/);
+  assert.ok(source.includes('[0-9a-f]{40}'), 'commit is a full lowercase SHA');
+  assert.match(source, /desktop-build\.yml/);
+  assert.match(source, /run\["head_sha"\]\s*==\s*sha/);
+  assert.match(source, /run\["status"\]\s*==\s*"completed"/);
+  assert.match(source, /run\["conclusion"\]\s*==\s*"success"/);
+  assert.match(source, /run\["head_branch"\]\s*==\s*"main"/);
+  assert.match(source, /run\["head_repository"\]\["id"\]\s*==\s*repo_id/);
+  assert.match(source, /run\["workflow_id"\]\s*==\s*workflow\["id"\]/);
+  assert.match(source, /artifact\["size_in_bytes"\]/);
+  assert.match(source, /entry\.file_size/);
+  assert.match(source, /SHA256SUMS/);
+  assert.match(source, /digest\(installer\)\s*==\s*listed\[filename\]/);
+  const draft = source.indexOf('"--draft"');
+  const readback = source.indexOf('== local_hashes', draft);
+  const publish = source.indexOf('"--draft=false"', readback);
+  assert.ok(draft >= 0 && readback > draft && publish > readback,
+    'draft creation precedes exact readback hashing and only then publication');
+  assert.match(source, /"--verify-tag"/);
+  assert.match(source, /git\/ref\/tags\/\{tag\}/);
+  assert.match(source, /"--prerelease"/);
+});
