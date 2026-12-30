@@ -104,11 +104,19 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import { mkdirSync, readdirSync, copyFileSync, readFileSync, writeFileSync } from 'node:fs';
-          import { resolve, basename, extname, join } from 'node:path';
+          import { resolve, basename, join } from 'node:path';
           import { createHash } from 'node:crypto';
           const source = resolve('src-tauri/target', process.env.RUST_TARGET, 'release/bundle');
           const destination = resolve('desktop-installers');
-          const expected = process.env.INSTALLER_EXTENSIONS.split(',');
+          const version = JSON.parse(readFileSync('package.json','utf8')).version;
+          const byTarget = {
+            'x86_64-pc-windows-msvc': [`Pidailey_${version}_x64-setup.exe`],
+            'aarch64-apple-darwin': [`Pidailey_${version}_aarch64.dmg`],
+            'x86_64-apple-darwin': [`Pidailey_${version}_x64.dmg`],
+            'x86_64-unknown-linux-gnu': [`Pidailey_${version}_amd64.deb`, `Pidailey_${version}_amd64.AppImage`]
+          };
+          if (!byTarget[process.env.RUST_TARGET]) throw new Error('Unexpected Rust target');
+          const expected = new Set(byTarget[process.env.RUST_TARGET]);
           const observed = new Set();
           const checksums = [];
           const names = new Set();
@@ -118,11 +126,11 @@ jobs:
               const file = join(directory, item.name);
               if (item.isDirectory()) {
                 walk(file);
-              } else if (item.isFile() && expected.includes(extname(item.name))) {
+              } else if (item.isFile() && expected.has(item.name)) {
                 const name = basename(file);
                 if (names.has(name)) throw new Error('Duplicate installer filename: ' + name);
                 names.add(name);
-                observed.add(extname(name));
+                observed.add(name);
                 const target = join(destination, name);
                 copyFileSync(file, target);
                 checksums.push(createHash('sha256').update(readFileSync(target)).digest('hex') + '  ' + name);
@@ -130,8 +138,8 @@ jobs:
             }
           }
           walk(source);
-          for (const extension of expected) {
-            if (!observed.has(extension)) throw new Error('Missing installer: ' + extension);
+          for (const name of expected) {
+            if (!observed.has(name)) throw new Error('Missing installer: ' + name);
           }
           writeFileSync(join(destination, 'SHA256SUMS.txt'), checksums.sort().join('\n') + '\n');
           JS

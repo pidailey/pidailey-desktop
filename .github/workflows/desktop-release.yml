@@ -135,11 +135,23 @@ jobs:
                       )
                   if artifact.get("digest"):
                       assert artifact["digest"] == "sha256:" + digest(archive), "Artifact archive digest mismatch"
+                  native_names = {
+                      "windows-x64": {f"Pidailey_{version}_x64-setup.exe"},
+                      "macos-arm64": {f"Pidailey_{version}_aarch64.dmg"},
+                      "macos-x64": {f"Pidailey_{version}_x64.dmg"},
+                      "linux-x64": {f"Pidailey_{version}_amd64.deb", f"Pidailey_{version}_amd64.AppImage"},
+                  }[platform]
+                  legacy_helpers = set()
+                  if platform == "linux-x64" and run_id == "52811954863" and sha == "0433502c4d33fe21b2a0625678eb4dc61b3d072a" and artifact_id == 18266127042:
+                      assert digest(archive) == "510c6b620c460a1cad3ee96449c05d711c45ae5e6857b75e32a81ff399eabd06"
+                      legacy_helpers = {"linuxdeploy-x86_64.AppImage", "linuxdeploy-plugin-appimage-x86_64.AppImage"}
+                  expected_names = native_names | legacy_helpers
                   platform_dir = root / platform
                   platform_dir.mkdir()
                   with zipfile.ZipFile(archive) as bundle:
                       entries = bundle.infolist()
-                      assert len(entries) == len(expected[platform]) + 1
+                      assert len(entries) == len(expected_names) + 1
+                      assert {entry.filename for entry in entries} == expected_names | {"SHA256SUMS.txt"}
                       assert len({entry.filename for entry in entries}) == len(entries)
                       for entry in entries:
                           filename = entry.filename
@@ -152,7 +164,7 @@ jobs:
                   manifest = platform_dir / "SHA256SUMS.txt"
                   assert manifest.is_file()
                   installers = {path.name: path for path in platform_dir.iterdir() if path.name != manifest.name}
-                  assert sorted(path.suffix for path in installers.values()) == sorted(expected[platform])
+                  assert set(installers) == expected_names
                   listed = {}
                   for line in manifest.read_text(encoding="utf-8").splitlines():
                       match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._ -]{0,199})", line)
@@ -163,6 +175,8 @@ jobs:
                   assert set(listed) == set(installers)
                   for filename, installer in installers.items():
                       assert digest(installer) == listed[filename], "Installer checksum mismatch"
+                      if filename in legacy_helpers:
+                          continue
                       destination = output / f"Pidailey-{platform}-{version}{installer.suffix}"
                       assert not destination.exists()
                       shutil.copyfile(installer, destination)
