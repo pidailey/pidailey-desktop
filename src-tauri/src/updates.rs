@@ -13,7 +13,8 @@ use std::{
 
 use reqwest::{blocking::Client, header, redirect::Policy, StatusCode};
 use sha2::{Digest, Sha256};
-use tauri::{Url, WebviewWindow};
+use tauri::Url;
+use crate::main_window::MainWindow;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 // Wake notifications from native focus, tray, visibility and navigation events
@@ -287,13 +288,13 @@ fn root_revision(client: &Client, service: Service) -> Option<Revision> {
     Some(Revision::Root(Sha256::digest(&body).into()))
 }
 
-fn is_foreground(window: &WebviewWindow) -> bool {
+fn is_foreground(window: &MainWindow) -> bool {
     window.is_visible().unwrap_or(false)
         && window.is_focused().unwrap_or(false)
         && !window.is_minimized().unwrap_or(true)
 }
 
-fn active_service(window: &WebviewWindow) -> Option<Service> {
+fn active_service(window: &MainWindow) -> Option<Service> {
     window.url().ok().as_ref().and_then(Service::from_url)
 }
 
@@ -328,7 +329,7 @@ impl WakeSignal {
 
 #[derive(Clone)]
 pub struct Monitor {
-    window: WebviewWindow,
+    window: MainWindow,
     state: Arc<Mutex<State>>,
     signal: Arc<WakeSignal>,
 }
@@ -356,7 +357,7 @@ impl Monitor {
 /// combined reachability or pending revision changes. Dispatch UI operations
 /// to the main thread if required by the native platform.
 pub fn start(
-    window: WebviewWindow,
+    window: MainWindow,
     on_status: impl Fn(Status) + Send + Sync + 'static,
 ) -> Monitor {
     let monitor = Monitor {

@@ -1,11 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod main_window;
+mod native_icons;
+mod terminal;
+#[cfg(any(target_os = "windows", test))]
+mod titlebar_layout;
+#[cfg(target_os = "windows")]
+mod windows_chrome;
 mod notifications;
 mod shell_policy;
 mod startup;
 mod updates;
 
 use shell_policy::{external_destination, startup_url, Service};
+use main_window::MainWindow;
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -15,10 +23,10 @@ use std::{
 };
 use tauri::{
     image::Image,
-    menu::{MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder},
+    menu::{IconMenuItemBuilder, MenuBuilder, MenuItem, MenuItemBuilder, SubmenuBuilder},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
     webview::{NewWindowResponse, PageLoadEvent},
-    Manager, Theme, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    Manager, Theme, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use updates::{Reachability, Status};
 
@@ -36,10 +44,10 @@ const INITIAL_STATUS: Status = Status {
 
 fn reachability_text(reachability: Reachability) -> &'static str {
     match reachability {
-        Reachability::Connected => "🟢 Server",
-        Reachability::Unreachable => "🔴 Server — Unreachable",
-        Reachability::Unknown => "⚪ Server — Checking",
-        Reachability::Paused => "⚪ Server — Paused",
+        Reachability::Connected => "Server — Connected",
+        Reachability::Unreachable => "Server — Unreachable",
+        Reachability::Unknown => "Server — Checking",
+        Reachability::Paused => "Server — Paused",
     }
 }
 
@@ -52,6 +60,10 @@ fn refresh_text(available: bool) -> &'static str {
     if available { "Update available — Refresh website" } else { "Refresh website" }
 }
 
+fn terminal_menu_icon() -> Image<'static> {
+    Image::new_owned(native_icons::terminal_rgba(), native_icons::TERMINAL_SIZE, native_icons::TERMINAL_SIZE)
+}
+
 fn tray_image(reachability: Reachability) -> tauri::Result<Image<'static>> {
     let png: &'static [u8] = match reachability {
         Reachability::Connected => include_bytes!("../icons/tray-healthy.png"),
@@ -61,7 +73,7 @@ fn tray_image(reachability: Reachability) -> tauri::Result<Image<'static>> {
     Image::from_bytes(png)
 }
 
-fn is_foreground(window: &WebviewWindow) -> bool {
+fn is_foreground(window: &MainWindow) -> bool {
     window.is_visible().unwrap_or(false)
         && window.is_focused().unwrap_or(false)
         && !window.is_minimized().unwrap_or(true)
@@ -97,7 +109,7 @@ impl NotificationUi {
 
 #[derive(Clone)]
 struct Indicator {
-    window: WebviewWindow,
+    window: MainWindow,
     current: Arc<Mutex<Status>>,
     // Drop a queued foreground result if hide/restore changed the window epoch.
     visibility_epoch: Arc<AtomicU64>,
@@ -126,6 +138,7 @@ impl Indicator {
             return;
         }
         let _ = self.window.set_title(&title(status));
+        self.window.set_status(status.reachability);
         let _ = self.status.set_text(reachability_text(status.reachability));
         let _ = self.refresh.set_text(refresh_text(status.update_available));
         if let Some(tray) = &self.tray {
@@ -236,20 +249,20 @@ fn wake(slot: &MonitorSlot) {
     }
 }
 
-fn retire_startup(window: &WebviewWindow) {
+fn retire_startup(window: &MainWindow) {
     if let Some(state) = window.try_state::<Arc<startup::Startup>>() { state.finish(); }
     if let Some(splash) = window.app_handle().get_webview_window("startup") {
         let _ = splash.destroy();
     }
 }
 
-fn show_window(window: &WebviewWindow) {
+fn show_window(window: &MainWindow) {
     if window.show().is_ok() { retire_startup(window); }
     let _ = window.unminimize();
     let _ = window.set_focus();
 }
 
-fn hide_window(window: &WebviewWindow, can_hide_to_tray: bool) {
+fn hide_window(window: &MainWindow, can_hide_to_tray: bool) {
     if let Some(state) = window.try_state::<Arc<startup::Startup>>() {
         if state.pending() {
             // Explicit hide during startup must not be undone by a late page
@@ -270,7 +283,7 @@ fn hide_window(window: &WebviewWindow, can_hide_to_tray: bool) {
 fn reveal_startup(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<Arc<startup::Startup>>() {
         if state.should_reveal() {
-            if let Some(main) = app.get_webview_window("main") {
+            if let Some(main) = MainWindow::get(app) {
                 // Don't steal focus from another application while loading.
                 let owns_focus = app.get_webview_window("startup")
                     .is_some_and(|splash| splash.is_focused().unwrap_or(false));
@@ -305,6 +318,9 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
         .enabled(false).build(app)?;
     let notification_toggle = MenuItemBuilder::with_id("tray_notification_toggle", "Enable notifications").build(app)?;
     let notification_pair = MenuItemBuilder::with_id("tray_notification_pair", "Open pairing settings").build(app)?;
+    let terminal = IconMenuItemBuilder::with_id("tray_terminal", "Open Pidailey SDK terminal").icon(terminal_menu_icon()).build(app)?;
+    #[cfg(target_os = "macos")]
+    let _ = terminal.set_icon_templated(Some(terminal_menu_icon()));
     let quit = MenuItemBuilder::with_id("tray_quit", "Quit Pidailey").build(app)?;
     let menu = MenuBuilder::new(app)
         .item(&status)
@@ -320,6 +336,7 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
         .item(&notification_status)
         .item(&notification_toggle)
         .item(&notification_pair)
+        .item(&terminal)
         .separator()
         .item(&quit)
         .build()?;
@@ -335,7 +352,7 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
             if cfg!(target_os = "windows") && matches!(event,
                 TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
                 | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }) {
-                if let Some(window) = tray.app_handle().get_webview_window("main") {
+                if let Some(window) = MainWindow::get(tray.app_handle()) {
                     show_window(&window);
                     wake(&monitor_slot);
                 }
@@ -375,6 +392,10 @@ fn main() {
                 .enabled(false).build(app)?;
             let notification_toggle = MenuItemBuilder::with_id("notification_toggle", "Enable notifications").build(app)?;
             let notification_pair = MenuItemBuilder::with_id("notification_pair", "Open pairing settings").build(app)?;
+            let terminal = IconMenuItemBuilder::with_id("terminal", "Open Pidailey SDK terminal").icon(terminal_menu_icon())
+                .accelerator("CmdOrCtrl+Shift+T").build(app)?;
+            #[cfg(target_os = "macos")]
+            let _ = terminal.set_icon_templated(Some(terminal_menu_icon()));
             let workspace_menu = SubmenuBuilder::new(app, "Pidailey")
                 .item(&status)
                 .separator()
@@ -382,7 +403,7 @@ fn main() {
                 .separator()
                 .item(&refresh).item(&browser)
                 .separator()
-                .item(&notification_status).item(&notification_toggle).item(&notification_pair)
+                .item(&notification_status).item(&notification_toggle).item(&notification_pair).item(&terminal)
                 .separator()
                 .item(&hide).item(&quit)
                 .build()?;
@@ -391,7 +412,8 @@ fn main() {
             #[cfg(target_os = "macos")]
             let edit_menu = edit_menu.undo().redo().separator();
             let edit_menu = edit_menu.cut().copy().paste().select_all().build()?;
-            app.set_menu(MenuBuilder::new(app).item(&workspace_menu).item(&edit_menu).build()?)?;
+            let native_menu = MenuBuilder::new(app).item(&workspace_menu).item(&edit_menu).build()?;
+            app.set_menu(native_menu.clone())?;
 
             // Bundled, offline, no-JavaScript branded launch window. The main
             // webview loads concurrently behind it, not after a fake delay.
@@ -431,14 +453,35 @@ fn main() {
             let load_pending = pending_load.clone();
             let load_monitor = monitor_slot.clone();
             let navigation_monitor = monitor_slot.clone();
-            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(Service::Workflow.url()))
+            #[cfg(target_os = "windows")]
+            let host = tauri::Window::builder(app, "main")
+                .title(title(INITIAL_STATUS))
+                .inner_size(1280.0, 800.0)
+                .min_inner_size(620.0, 466.0)
+                .visible(false)
+                .focused(false)
+                .theme(Some(Theme::Dark))
+                .background_color(tauri::webview::Color(0, 0, 0, 255))
+                .build()?;
+            #[cfg(target_os = "windows")]
+            let _custom_frame = {
+                if let Some(icon) = app.default_window_icon() { let _ = host.set_icon(icon.clone()); }
+                windows_chrome::install(&host, &native_menu)
+            };
+            #[cfg(target_os = "windows")]
+            let builder = tauri::webview::WebviewBuilder::new("main", WebviewUrl::External(Service::Workflow.url()))
+                .focused(false)
+                .background_color(tauri::webview::Color(0, 0, 0, 255));
+            #[cfg(not(target_os = "windows"))]
+            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(Service::Workflow.url()))
                 .title(title(INITIAL_STATUS))
                 .inner_size(1280.0, 800.0)
                 .visible(splash.is_none())
                 .focused(splash.is_none())
                 .background_color(tauri::webview::Color(0, 0, 0, 255))
                 .min_inner_size(620.0, 430.0)
-                .theme(Some(Theme::Dark))
+                .theme(Some(Theme::Dark));
+            let builder = builder
                 .devtools(false)
                 // Keep ordinary website file inputs and drag/drop behavior. No
                 // native file APIs, plugins or JS bridge commands are registered.
@@ -475,11 +518,25 @@ fn main() {
                         monitor.mark_refreshed();
                     }
                 })
-                .on_document_title_changed(move |window, _| {
+                .on_document_title_changed(move |view, _| {
                     let status = title_status.lock().map(|value| *value).unwrap_or(INITIAL_STATUS);
-                    let _ = window.set_title(&title(status));
-                })
-                .build()?;
+                    if let Some(window) = MainWindow::get(view.app_handle()) {
+                        let _ = window.set_title(&title(status));
+                    }
+                });
+            #[cfg(target_os = "windows")]
+            let window = {
+                let size = host.inner_size()?;
+                let top = windows_chrome::header_height(&host).min(size.height.saturating_sub(1));
+                let view = host.add_child(builder,
+                    tauri::PhysicalPosition::new(0i32, top as i32),
+                    tauri::PhysicalSize::new(size.width.max(1), size.height.saturating_sub(top).max(1)))?;
+                let window = MainWindow::new(host, view);
+                if splash.is_none() { let _ = window.show(); window.layout(); let _ = window.set_focus(); }
+                window
+            };
+            #[cfg(not(target_os = "windows"))]
+            let window = MainWindow::new(builder.build()?);
 
             // Some Linux desktop environments lack a visible status notifier
             // host even if AppIndicator construction succeeds. Never make the
@@ -549,7 +606,8 @@ fn main() {
                         event_ui.pause();
                         wake(&event_monitor);
                     }
-                    WindowEvent::Focused(true) | WindowEvent::Resized(_) => {
+                    WindowEvent::Focused(true) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                        event_window.layout();
                         event_state.active.store(is_foreground(&event_window), Ordering::Release);
                         event_ui.visibility_changed();
                         wake(&event_monitor);
@@ -558,13 +616,14 @@ fn main() {
                 }
             });
 
+            window.layout();
             state.active.store(is_foreground(&window), Ordering::Release);
 
             // The native menu and tray menu use unique IDs and a single handler.
             // Explicit tray actions restore the real existing webview (no reload
             // on Show/Hide), and only explicit Refresh reloads the current page.
             app.on_menu_event(move |handle, event| {
-                let Some(window) = handle.get_webview_window("main") else { return };
+                let Some(window) = MainWindow::get(handle) else { return };
                 let id = event.id().as_ref();
                 match id {
                     "workflow" | "console" | "tray_workflow" | "tray_console" => {
@@ -586,6 +645,14 @@ fn main() {
                             if window.reload().is_err() {
                                 if let Ok(mut pending) = pending_load.lock() { *pending = None; }
                             }
+                        }
+                    }
+                    "terminal" | "tray_terminal" => {
+                        if crate::terminal::open_sdk_terminal().is_err() {
+                            #[cfg(target_os = "windows")]
+                            windows_chrome::show_terminal_error(&window);
+                            #[cfg(not(target_os = "windows"))]
+                            eprintln!("Pidailey SDK terminal could not open. Check that the SDK is installed.");
                         }
                     }
                     "notification_toggle" | "tray_notification_toggle" => {
@@ -650,7 +717,7 @@ fn main() {
     app.run(|_handle, _event| {
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = _event {
-            if let Some(window) = _handle.get_webview_window("main") { show_window(&window); }
+            if let Some(window) = MainWindow::get(_handle) { show_window(&window); }
         }
     });
 }
