@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod notifications;
 mod shell_policy;
 mod updates;
 
@@ -70,6 +71,27 @@ struct TrayUi {
     icon: TrayIcon,
     refresh: MenuItem<tauri::Wry>,
     status: MenuItem<tauri::Wry>,
+    notification_status: MenuItem<tauri::Wry>,
+    notification_toggle: MenuItem<tauri::Wry>,
+}
+
+#[derive(Clone)]
+struct NotificationUi {
+    status: MenuItem<tauri::Wry>,
+    toggle: MenuItem<tauri::Wry>,
+    tray: Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>,
+}
+impl NotificationUi {
+    fn apply(&self, display: notifications::Display, enabled: bool) {
+        let label = display.label();
+        let action = if enabled { "Disable notifications" } else { "Enable notifications" };
+        let _ = self.status.set_text(&label);
+        let _ = self.toggle.set_text(action);
+        if let Some((status, toggle)) = &self.tray {
+            let _ = status.set_text(&label);
+            let _ = toggle.set_text(action);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -240,6 +262,10 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
     let console = MenuItemBuilder::with_id("tray_console", "Open Console").build(app)?;
     let refresh = MenuItemBuilder::with_id("tray_refresh", refresh_text(false)).build(app)?;
     let browser = MenuItemBuilder::with_id("tray_browser", "Open in browser").build(app)?;
+    let notification_status = MenuItemBuilder::with_id("tray_notification_status", "Notifications — Off")
+        .enabled(false).build(app)?;
+    let notification_toggle = MenuItemBuilder::with_id("tray_notification_toggle", "Enable notifications").build(app)?;
+    let notification_pair = MenuItemBuilder::with_id("tray_notification_pair", "Open pairing settings").build(app)?;
     let quit = MenuItemBuilder::with_id("tray_quit", "Quit Pidailey").build(app)?;
     let menu = MenuBuilder::new(app)
         .item(&status)
@@ -251,6 +277,10 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
         .item(&console)
         .item(&refresh)
         .item(&browser)
+        .separator()
+        .item(&notification_status)
+        .item(&notification_toggle)
+        .item(&notification_pair)
         .separator()
         .item(&quit)
         .build()?;
@@ -275,7 +305,7 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
     #[cfg(target_os = "windows")]
     let builder = builder.show_menu_on_left_click(false);
     let icon = builder.build(app)?;
-    Ok(TrayUi { icon, refresh, status })
+    Ok(TrayUi { icon, refresh, status, notification_status, notification_toggle })
 }
 
 fn main() {
@@ -302,12 +332,18 @@ fn main() {
                 .accelerator("CmdOrCtrl+Shift+H").build(app)?;
             let quit = MenuItemBuilder::with_id("quit_app", "Quit Pidailey")
                 .accelerator("CmdOrCtrl+Q").build(app)?;
+            let notification_status = MenuItemBuilder::with_id("notification_status", "Notifications — Off")
+                .enabled(false).build(app)?;
+            let notification_toggle = MenuItemBuilder::with_id("notification_toggle", "Enable notifications").build(app)?;
+            let notification_pair = MenuItemBuilder::with_id("notification_pair", "Open pairing settings").build(app)?;
             let workspace_menu = SubmenuBuilder::new(app, "Pidailey")
                 .item(&status)
                 .separator()
                 .item(&workflow).item(&console)
                 .separator()
                 .item(&refresh).item(&browser)
+                .separator()
+                .item(&notification_status).item(&notification_toggle).item(&notification_pair)
                 .separator()
                 .item(&hide).item(&quit)
                 .build()?;
@@ -377,6 +413,27 @@ fn main() {
             let tray = build_tray(app, monitor_slot.clone()).ok();
             let can_hide_to_tray = tray.is_some() && !cfg!(target_os = "linux");
             if can_hide_to_tray { let _ = hide.set_text("Hide to tray"); }
+            let notification_ui = NotificationUi {
+                status: notification_status,
+                toggle: notification_toggle,
+                tray: tray.as_ref().map(|t| (t.notification_status.clone(), t.notification_toggle.clone())),
+            };
+            let notice_slot = Arc::new(Mutex::new(None::<notifications::Monitor>));
+            let notice_publish_slot = notice_slot.clone();
+            let notice_publish_ui = notification_ui.clone();
+            let notice_handle = app.handle().clone();
+            let notice_monitor = notifications::Monitor::start(move |epoch, display| {
+                let slot = notice_publish_slot.clone();
+                let ui = notice_publish_ui.clone();
+                let _ = notice_handle.run_on_main_thread(move || {
+                    if let Some(monitor) = slot.lock().ok().and_then(|value| value.clone()) {
+                        if monitor.epoch_is(epoch) {
+                            ui.apply(display, monitor.enabled());
+                        }
+                    }
+                });
+            });
+            if let Ok(mut slot) = notice_slot.lock() { *slot = Some(notice_monitor.clone()); }
             let ui = Indicator {
                 window: window.clone(),
                 current: current_status,
@@ -454,6 +511,22 @@ fn main() {
                             }
                         }
                     }
+                    "notification_toggle" | "tray_notification_toggle" => {
+                        let (_, display) = notice_monitor.toggle();
+                        notification_ui.apply(display, notice_monitor.enabled());
+                    }
+                    "notification_pair" | "tray_notification_pair" => {
+                        // The human enters only the short pairing code on the
+                        // existing authenticated Workflow site. No secrets or
+                        // browser sessions are passed to native code.
+                        show_window(&window);
+                        let pairing = Url::parse("https://workflow.pidailey.workers.dev/")
+                            .expect("fixed pairing settings URL");
+                        if window.url().ok().as_ref() != Some(&pairing) {
+                            let _ = window.navigate(pairing);
+                        }
+                        wake(&monitor_slot);
+                    }
                     "browser" | "tray_browser" => {
                         // Start from a stable root. Browser authentication is
                         // independent; never export an OAuth callback or cookies.
@@ -472,6 +545,7 @@ fn main() {
                     }
                     "quit_app" | "tray_quit" => {
                         quitting.store(true, Ordering::Release);
+                        notice_monitor.stop();
                         handle.exit(0);
                     }
                     _ => {}

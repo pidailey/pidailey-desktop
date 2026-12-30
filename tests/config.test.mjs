@@ -187,3 +187,22 @@ test('release is a distinct, manually authorized checksum-verified publishing la
   assert.match(source, /git\/ref\/tags\/\{tag\}/);
   assert.match(source, /"--prerelease"/);
 });
+
+test('native notifications remain opt-in, scoped and independent of remote IPC', () => {
+  const main = read('src-tauri/src/main.rs');
+  const source = read('src-tauri/src/notifications.rs');
+  assert.match(manifest, /^notify-rust\s*=\s*"=4\.19\.1"$/m);
+  assert.match(source, /https:\/\/workflow\.pidailey\.workers\.dev\/api\/desktop-notifications/);
+  assert.match(source, /\.redirect\(Policy::none\(\)\)/);
+  assert.match(source, /RESPONSE_LIMIT: u64 = 16 \* 1024/);
+  assert.match(source, /FEED_INTERVAL: Duration = Duration::from_secs\(120\)/);
+  assert.match(source, /BACKOFF: Duration = Duration::from_secs\(300\)/);
+  assert.match(source, /Zeroizing::new\(URL_SAFE_NO_PAD\.encode/);
+  assert.match(source, /Sha256::digest\(bearer\.as_bytes\(\)\)/);
+  assert.match(source, /wait_while\(control, \|s\| !s\.enabled && !s\.shutdown\)/);
+  assert.match(source, /\.bearer_auth\(bearer\)/);
+  assert.doesNotMatch(source, /std::fs|File::create|cookie_store|println!|eprintln!/);
+  assert.match(main, /notification_toggle/);
+  assert.match(main, /Open pairing settings/);
+  assert.match(main, /notice_monitor\.stop\(\)/);
+});

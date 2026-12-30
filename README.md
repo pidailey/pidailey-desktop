@@ -18,9 +18,21 @@ The native system tray, where supported by the operating system, provides quick 
 
 Supported tray mode allows hiding the window instead of closing the process. Hidden/minimized windows do not perform desktop background revision/status polling, and the result is marked unknown until the visible workspace is checked again. The embedded website's own resource behavior remains under the website's control. Keeping the application resident in the tray may still occupy memory; choose **Quit Pidailey** to exit the process. Some Linux desktops do not provide a usable system tray, so normal window closing remains available there.
 
+## Native notifications (v0.1.1)
+
+The desktop preview can receive private, generic OS notifications for verified workflow stage completion, run completion, agent handoff, approval and blocked work once the matching notification API is deployed on Workflow. This is an opt-in feature, not automatic permission escalation. The native build by itself cannot provide notifications from an older website deployment.
+
+1. Open the Pidailey window or tray menu and select **Enable notifications**.
+2. Read the temporary pairing code from the native menu. Select **Open pairing settings** to open Workflow, sign in normally, and choose **Link Pidailey Desktop** in the Notifications panel. Approve only a code shown by your own desktop app.
+3. When the desktop menu says **Notifications — On**, keep Pidailey running (including in the tray). Choose **Disable notifications** to disconnect.
+
+The separate notification-only grant never grants access to run data, operating actions or provider credentials. It is tied to the authorized account and current web session; expiration, logout or access changes require pairing again. It is not stored on disk. Native banners contain generic descriptions, not run names, email addresses or private artifact links. Your operating system may suppress banners; native dispatch is not proof they were seen.
+
+A paired client performs one small notification-only check every two minutes after activity, backing off to five minutes while idle or on errors. It does not fetch dashboards, provider metrics or resources when hidden. Pairing is a brief five-second check only while explicitly requested, and disabling notifications stops background checks. A final best-effort revoke is sent on explicit disable; exiting removes the in-memory credential and any server-side grant expires. Re-pair after restart. Actual Windows, macOS and Linux notification display remains subject to installed-app and OS notification settings.
+
 ## Authentication and privacy
 
-Workflow and Console retain their separate existing web sessions. The app does not read or store provider credentials, share authentication between sites, inject a privileged native bridge into either site, or add new database entries. Opening an external link in the system browser does not transfer the desktop session automatically.
+Workflow and Console retain their separate existing web sessions. The app does not read or store provider credentials, share authentication between sites, inject a privileged native bridge into either site, or give the remote page native system privileges. Optional desktop pairing uses a dedicated scoped grant on the existing Workflow service, not the web session itself. Opening an external link in the system browser does not transfer the desktop session automatically.
 
 Some providers (including Google) reject OAuth inside embedded browsers. Start provider account linking from the regular system browser, and use the site's normal authentication there. Do not transfer an OAuth callback URL, authorization code, or token from the desktop window into the browser. The desktop app is not a new OAuth client.
 

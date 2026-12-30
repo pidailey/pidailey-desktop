@@ -1,1 +1,1 @@
-{"name":"pidailey-desktop","version":"0.1.0","private":true,"scripts":{"tauri":"tauri","build":"tauri build","test":"node --test tests/*.test.mjs"},"devDependencies":{"@tauri-apps/cli":"2.13.1"}}
+{"name":"pidailey-desktop","version":"0.1.1","private":true,"scripts":{"tauri":"tauri","build":"tauri build","test":"node --test tests/*.test.mjs"},"devDependencies":{"@tauri-apps/cli":"2.13.1"}}
