@@ -20,7 +20,7 @@ The native binary is not silently replaced by a website deployment. A future cha
 
 The native system tray, where supported by the operating system, provides quick actions to reopen a workspace, refresh the visible website and explicitly quit the app. The small green, red, or gray dot represents the last checked public site reachability (green: reachable; red: unreachable; gray: not checked or stale). It is not evidence of authentication, database health, workflow activity, provider permissions or completed production work.
 
-Supported tray mode allows hiding the window instead of closing the process. Hidden/minimized windows do not perform desktop background revision/status polling, and the result is marked unknown until the visible workspace is checked again. The embedded website's own resource behavior remains under the website's control. Keeping the application resident in the tray may still occupy memory; choose **Quit Pidailey** to exit the process. Some Linux desktops do not provide a usable system tray, so normal window closing remains available there.
+Supported tray mode allows hiding the window instead of closing the process. Hidden/minimized windows do not perform desktop background revision/status polling, and the result is marked unknown until the visible workspace is checked again. Native show and focus events wake checks immediately; the hidden fallback verifies only local window state every 20 seconds to reduce unnecessary idle wakeups. The embedded website's own resource behavior remains under the website's control. Keeping the application resident in the tray may still occupy memory; choose **Quit Pidailey** to exit the process. Some Linux desktops do not provide a usable system tray, so normal window closing remains available there.
 
 ## Native notifications (v0.1.1)
 
@@ -52,6 +52,12 @@ Use versioned, checksum-verified prerelease installers from [Pidailey Desktop re
 | Linux x64 | `.deb` or `.AppImage` |
 
 Each output includes `SHA256SUMS.txt`. Verify the downloaded installer against that file before use. The initial Windows installer is unsigned; Windows may display reputation/smart-screen warnings. The macOS builds are ad-hoc signed, not Apple-notarized; normal macOS security policy may prevent installation. Do not disable platform security to install an unverified binary. Production signing and notarization are deliberately separate from this no-paid-signing build.
+
+## Microsoft Store
+The separate [Store packaging preparation](store/README.md) describes a manual
+unsigned MSIX candidate workflow. Store submission is deferred. Nothing in this
+repository provides a signing certificate or submits an app to Microsoft.
+The existing GitHub installers remain unsigned previews.
 
 ## Build on a supported computer
 

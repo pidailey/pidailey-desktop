@@ -302,7 +302,7 @@ fn pair_and_poll<F: Fn(u64, Display)>(
                     let mut notification = notify_rust::Notification::new();
                     notification.summary(heading).body(body).appname("Pidailey");
                     #[cfg(target_os = "windows")]
-                    notification.app_id("dev.pidailey.desktop");
+                    notification.app_id(option_env!("PIDAILEY_STORE_AUMID").unwrap_or("dev.pidailey.desktop"));
                     #[cfg(target_os = "linux")]
                     {
                         if let Ok(handle) = notification.show() {

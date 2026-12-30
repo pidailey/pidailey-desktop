@@ -1,0 +1,85 @@
+name: Prepare Pidailey Microsoft Store MSIX
+
+on:
+  workflow_dispatch:
+    inputs:
+      store_version:
+        description: 'Reserved Store package version (four parts, major >0, final 0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      CI: 'true'
+      RUST_VERSION: '1.101.0'
+      RUST_TARGET: x86_64-pc-windows-msvc
+      MS_STORE_VERSION: ${{ inputs.store_version }}
+      MS_STORE_PACKAGE_NAME: ${{ vars.MS_STORE_PACKAGE_NAME }}
+      MS_STORE_PUBLISHER: ${{ vars.MS_STORE_PUBLISHER }}
+      MS_STORE_DISPLAY_NAME: ${{ vars.MS_STORE_DISPLAY_NAME }}
+      MS_STORE_PACKAGE_FAMILY: ${{ vars.MS_STORE_PACKAGE_FAMILY }}
+      PIDAILEY_STORE_AUMID: ${{ vars.MS_STORE_PACKAGE_FAMILY }}!Pidailey
+    steps:
+      - name: Check out reviewed native source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Require exact confirmed Partner Center identity
+        shell: powershell
+        run: |
+          python scripts/store-manifest.py --validate-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p "test_store_manifest.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Set up pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add "$RUST_TARGET"
+
+      - name: Install dependencies and run tests
+        shell: bash
+        run: |
+          npm ci
+          npm test
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target "$RUST_TARGET"
+
+      - name: Build the Store-identity standalone executable
+        shell: bash
+        run: |
+          npm run build -- --ci --target "$RUST_TARGET" --no-bundle -- --locked
+          git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
+
+      - name: Prepare and verify unsigned MSIX
+        shell: powershell
+        run: |
+          $binaryDir = 'src-tauri/target/x86_64-pc-windows-msvc/release'
+          $candidates = @('pidailey-desktop.exe','Pidailey.exe') | ForEach-Object {
+            Join-Path $binaryDir $_
+          } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+          if (@($candidates).Count -ne 1) { throw 'Expected exactly one standalone Pidailey executable.' }
+          & .\scripts\package-store.ps1 -Binary (@($candidates)[0]) -Output store-artifacts
+
+      - name: Retain verified submission candidate only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pidailey-store-${{ github.sha }}-unsigned
+          path: store-artifacts/
+          if-no-files-found: error
+          retention-days: 14

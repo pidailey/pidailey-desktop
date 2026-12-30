@@ -10,3 +10,5 @@
 *.pem
 *.key
 /desktop-installers/
+
+/store-artifacts/

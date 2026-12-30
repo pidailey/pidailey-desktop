@@ -1,10 +1,55 @@
-# Website revision integration (next normal website release)
+# Website integration (next normal website release)
 
-This is an optional, **not automatically applied** companion patch for the Pidailey Workflow website repository. It is intentionally not a deployment or a GitHub workflow. The current desktop app opens the live site without requiring this patch.
+The original revision-only patch is an optional, **not automatically applied** companion patch for the Pidailey Workflow website repository. It is intentionally not a deployment or a GitHub workflow. The current desktop app opens the live site without requiring this patch.
 
 The patch was reviewed against the public `pidailey/workflow` main commit `f807ab28235b03962339281937a0498634525c11`. It adds a deterministic UI revision response header and focused tests without changing the health response bodies, authentication, database, provider configuration, or deployment bindings. Existing locally run Console monitor ACL and Workflow Portal regression suites passed against the patched review baseline. This does not establish that the patch has been deployed.
 
-## Integrate and verify in the next normal website release
+## Combined desktop integration for the next normal website release
+
+Use [website-desktop-integration.patch](website-desktop-integration.patch) when
+shipping the current desktop integration together: revision header, native
+notification pairing/feed and browser-only OS-specific download button. It
+**supersedes** the standalone `website-ui-revision.patch` for this combined
+release; do not apply both to the same checkout.
+
+- Pinned review base: `pidailey/workflow` commit
+  `f807ab28235b03962339281937a0498634525c11`.
+- SHA-256 of the combined patch:
+  `4d7a4f6364f6f4b51711a1765a0d5b78a5ca6057a797e5f8f41452c3f1cfe7c5`
+  (22 paths, exact patch and file readback verified).
+- The six focused suites passed on the exact source, including existing Portal
+  authentication/permissions, Console monitor and both UIs, 49 notification
+  route/SQL checks and 11 browser-platform/desktop-marker checks. Notification
+  route tests use a synthetic local session/grant fixture, not production users.
+
+Re-read the latest website main and live versions before integrating. If any
+source or migration numbering has changed, reconcile the patch against actual
+current code, rerun the focused suites and full website release CI, and never
+force old source into production. Review the included website
+`docs/desktop-notifications.md` for protocol, permission and migration details.
+The two additive migrations are Portal `0030_desktop_notifications.sql` and
+Console `0035_desktop_notifications.sql` on the pinned baseline; verify their
+current numbering and schema before applying during the approved normal
+release. The plain `DESKTOP_NOTIFICATIONS_ENABLED` variable defaults off; only
+enable after both migrations and both exact matching Worker versions are
+verified, without changing other credentials, bindings or provider settings.
+Full Access users pair through their existing authenticated Workflow
+Notifications panel; role/session changes revoke access, no provider recovery
+is performed by tray polling, and alerts contain no private run data.
+
+The download button is hidden by default and appears only on a supported
+desktop web browser, not within Tauri (a purely cosmetic marker). It links to
+the official public installer release page without polling the GitHub API.
+The Windows Microsoft Store submission is deferred; replace/add a Store link
+only after the actual listing is published and verified.
+
+After the agreed normal release verify both public health stamps, unauthenticated
+notification denial, website CTA rendering and actual authorization/device
+pairing with an approved least-privilege test identity. Do not send fabricated
+workflow notifications or alter live run records. Actual user OS banners need
+installed-device testing.
+
+## Standalone revision-only integration (historical alternative)
 
 1. Check out the **then-current** website main source in a clean review workspace. Inspect any source drift; rebase and refresh the patch if needed. The historical review baseline is not a deployment target. Do not revert or deploy pending/unrelated source simply to introduce the header.
 2. From the website repository root, set `PATCH` to the path of this supplied patch and check applicability:

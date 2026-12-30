@@ -20,6 +20,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 // handle normal transitions. This slow fallback covers missed platform events;
 // it never starts a request while the window is inactive.
 const EVENT_RECHECK: Duration = Duration::from_secs(2);
+// Explicit native show/focus/resize events wake immediately. Hidden fallback
+// only recovers a missed OS event and does no network work while inactive.
+const IDLE_EVENT_RECHECK: Duration = Duration::from_secs(20);
 const RESUME_MIN_INTERVAL: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const ROOT_LIMIT: u64 = 256 * 1024;
@@ -476,7 +479,7 @@ pub fn start(
                     signal.wait(wake_generation, remaining.min(EVENT_RECHECK));
                 } else {
                     // Idle/tray has no scheduled network checks whatsoever.
-                    signal.wait(wake_generation, EVENT_RECHECK);
+                    signal.wait(wake_generation, IDLE_EVENT_RECHECK);
                 }
             }
         });

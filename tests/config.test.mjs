@@ -111,6 +111,8 @@ test('deployment checks use bounded, credential-free foreground transport', () =
   assert.match(updater, /Condvar/);
   assert.match(updater, /RESUME_MIN_INTERVAL/);
   assert.match(updater, /signal\.wait\(wake_generation/);
+  assert.match(updater, /IDLE_EVENT_RECHECK: Duration = Duration::from_secs\(20\)/);
+  assert.match(updater, /signal\.wait\(wake_generation, IDLE_EVENT_RECHECK\)/);
   assert.match(updater, /\.take\(ROOT_LIMIT\s*\+\s*1\)/);
   assert.match(updater, /window\.is_visible\(\)/);
   assert.match(updater, /window\.is_focused\(\)/);
@@ -233,4 +235,23 @@ test('native launch screen is bundled, animated, local-only and bounded', () => 
   assert.match(state, /wait_timeout_while/);
   assert.doesNotMatch(state, /thread::sleep/);
   assert.match(policy, /url\.path\(\) == "\/splash\.html"/);
+});
+
+test('Store packaging is a deferred manual artifact, never a signing or publishing lane', () => {
+  const workflow = read('.github/workflows/store-package.yml');
+  const pack = read('scripts/package-store.ps1');
+  const source = read('src-tauri/src/notifications.rs');
+  assert.match(workflow, /workflow_dispatch:/);
+  assert.doesNotMatch(workflow, /^\s*(?:push|pull_request|schedule):/m);
+  assert.match(workflow, /^permissions:\s*\n\s+contents: read/m);
+  assert.match(workflow, /MS_STORE_PACKAGE_FAMILY: \$\{\{ vars\.MS_STORE_PACKAGE_FAMILY \}\}/);
+  assert.match(workflow, /store-manifest\.py --validate-only/);
+  assert.match(workflow, /--no-bundle -- --locked/);
+  assert.match(workflow, /actions\/upload-artifact@/);
+  assert.doesNotMatch(workflow, /\$\{\{\s*secrets\.|sign-tool|signtool|gh release|publish-store/i);
+  assert.match(pack, /\$makeappx pack/);
+  assert.match(pack, /\$makeappx unpack/);
+  assert.match(pack, /Get-FileHash/);
+  assert.match(pack, /--verify/);
+  assert.match(source, /option_env!\("PIDAILEY_STORE_AUMID"\)\.unwrap_or\("dev\.pidailey\.desktop"\)/);
 });
