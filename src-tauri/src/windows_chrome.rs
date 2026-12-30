@@ -6,7 +6,7 @@ use crate::{titlebar_layout::{self, Layout, Rect as LayoutRect}, updates::Reacha
 use std::{cell::Cell, ffi::c_void, mem::size_of, ptr::{null, null_mut}, rc::Rc};
 use tauri::{menu::Menu, Manager, PhysicalPosition, Window};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{Dwm::*, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
@@ -26,6 +26,25 @@ const TERMINAL_ID: u16 = 0x6d02;
 const BUTTON_SUBCLASS: usize = 0x6d03;
 const BUTTON_HOVER_PROP: &[u16] = &[80,105,100,97,105,108,101,121,67,104,114,111,109,101,72,111,118,101,114,0];
 
+// An exact regular instance of the website's OFL font, embedded in the
+// executable. GDI adds a non-enumerable process-private memory font only;
+// no system installation, registry, filesystem lookup or network request.
+const CAPTION_FONT: &[u8] = include_bytes!("../../frontend/fonts/PidaileyUISans-Regular.ttf");
+const CAPTION_FACE: &str = "Pidailey UI Sans";
+struct CaptionFont(HANDLE);
+impl CaptionFont {
+    unsafe fn register() -> Option<Self> {
+        let mut count = 0u32;
+        let handle = AddFontMemResourceEx(CAPTION_FONT.as_ptr().cast(), CAPTION_FONT.len() as u32, null_mut(), &mut count);
+        if handle.is_null() { return None; }
+        if count != 1 { let _ = RemoveFontMemResourceEx(handle); return None; }
+        Some(Self(handle))
+    }
+}
+impl Drop for CaptionFont {
+    fn drop(&mut self) { unsafe { let _ = RemoveFontMemResourceEx(self.0); } }
+}
+
 struct State {
     window: Window,
     menu: Menu<tauri::Wry>,
@@ -33,6 +52,7 @@ struct State {
     status: Cell<Reachability>,
     logo: HWND,
     terminal: HWND,
+    caption_font: Option<CaptionFont>,
     // Native original HWND style restored if DWM/glass setup fails.
     old_style: isize,
     buffers: bool,
@@ -133,11 +153,12 @@ unsafe fn fill(hdc:HDC,rect:&RECT,color:u32) {
     let b=CreateSolidBrush(color);
     if !b.is_null(){FillRect(hdc,rect,b);DeleteObject(b);}
 }
-unsafe fn text(hdc:HDC,rect:&mut RECT,value:&str,color:u32,dpi:u32) {
+unsafe fn text(hdc:HDC,rect:&mut RECT,value:&str,color:u32,dpi:u32,private_font:bool) {
     let mut w=wide(value);
     let mut font=LOGFONTW::default();
     font.lfHeight=-titlebar_layout::scale(13,dpi).max(1);
-    for (slot,ch) in font.lfFaceName.iter_mut().zip("Segoe UI".encode_utf16()){*slot=ch;}
+    font.lfWeight=400;
+    for (slot,ch) in font.lfFaceName.iter_mut().zip((if private_font { CAPTION_FACE } else { "Segoe UI" }).encode_utf16()){*slot=ch;}
     let created=CreateFontIndirectW(&font);
     let old_font=SelectObject(hdc,if created.is_null(){GetStockObject(DEFAULT_GUI_FONT)}else{created});
     let old_color=SetTextColor(hdc,color);
@@ -190,7 +211,7 @@ unsafe fn paint_header(hwnd:HWND,s:&State) {
             let mut tr=win_rect(r);
             tr.left=cx+titlebar_layout::scale(11,d);
             let label=if hc {match s.status.get(){Reachability::Connected=>"Online",Reachability::Unreachable=>"Offline",Reachability::Unknown=>"Checking",Reachability::Paused=>"Paused"}}else{"Server"};
-            text(target,&mut tr,label,fg,d);
+            text(target,&mut tr,label,fg,d,s.caption_font.is_some());
         }
         if buffer!=0 {
             if !buffer_dc.is_null(){let _=BufferedPaintSetAlpha(buffer,&rect,255);let _=EndBufferedPaint(buffer,1);}
@@ -378,7 +399,7 @@ pub fn install(window:&Window,menu:&Menu<tauri::Wry>)->bool{
         let old_style=GetWindowLongPtrW(hwnd,GWL_STYLE);
         let buffers=BufferedPaintInit()>=0;
         let retry_message=RegisterWindowMessageW(wide("Pidailey.NativeChrome.BoundsRetry.1").as_ptr());
-        let s=Rc::new(State{window:window.clone(),menu:menu.clone(),enabled:Cell::new(true),status:Cell::new(Reachability::Unknown),logo,terminal,old_style,buffers,retry_message,bounds_retry_used:Cell::new(false)});
+        let s=Rc::new(State{window:window.clone(),menu:menu.clone(),enabled:Cell::new(true),status:Cell::new(Reachability::Unknown),logo,terminal,caption_font:CaptionFont::register(),old_style,buffers,retry_message,bounds_retry_used:Cell::new(false)});
         let raw=Rc::into_raw(s.clone());
         if SetWindowSubclass(hwnd,Some(host_proc),HEADER_SUBCLASS,raw as usize)==0 {
             drop(Rc::from_raw(raw));if buffers{let _=BufferedPaintUnInit();}
@@ -413,4 +434,40 @@ pub fn set_status(window:&Window,reachability:Reachability){
 pub fn show_terminal_error(window:&Window){
     let Ok(h)=window.hwnd()else{return};
     unsafe{MessageBoxW(h.0 as HWND,wide("The Pidailey SDK terminal could not be opened. Check that the SDK is installed and its executable directory is on PATH.").as_ptr(),wide("Pidailey").as_ptr(),MB_OK|MB_ICONINFORMATION);}
+}
+
+
+// A Windows runner can verify the actual embedded GDI face without a window,
+// network, or a personal device. Interactive GUI/Snap QA remains separate.
+#[cfg(test)]
+mod font_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_google_sans_caption_resolves_in_gdi() {
+        unsafe {
+            let resource = CaptionFont::register().expect("private caption font registration");
+            let dc = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            let mut font = LOGFONTW::default();
+            font.lfHeight = -13;
+            font.lfWeight = 400;
+            for (slot, ch) in font.lfFaceName.iter_mut().zip(CAPTION_FACE.encode_utf16()) {
+                *slot = ch;
+            }
+            let created = CreateFontIndirectW(&font);
+            assert!(!created.is_null());
+            let previous = SelectObject(dc, created);
+            let mut name = [0u16; 64];
+            let count = GetTextFaceW(dc, name.len() as i32, name.as_mut_ptr());
+            let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+            let selected = String::from_utf16_lossy(&name[..end]);
+            SelectObject(dc, previous);
+            DeleteObject(created);
+            DeleteDC(dc);
+            drop(resource);
+            assert!(count > 0);
+            assert_eq!(selected, CAPTION_FACE);
+        }
+    }
 }

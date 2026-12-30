@@ -28,7 +28,7 @@ pub(crate) fn run(app: &AppHandle, action: DeskAction) -> bool {
 
 pub(crate) fn about_text() -> String {
     format!(
-        "Pidailey Desktop\nVersion {} · {} {}\nCopyright © Subhajit Maji\n\nRelease notes and feedback open the public desktop repository in your default browser. Nothing is submitted automatically. Review your feedback before posting.",
+        "Pidailey Desktop\nVersion {} · {} {}\nCopyright © Subhajit Maji\nTypeface: Google Sans, SIL Open Font License 1.1\n\nRelease notes and feedback open the public desktop repository in your default browser. Nothing is submitted automatically. Review your feedback before posting.",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH
