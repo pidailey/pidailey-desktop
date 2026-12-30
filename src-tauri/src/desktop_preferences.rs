@@ -35,6 +35,15 @@ fn write(path:&Path,old:Option<Record>,next:Record)->io::Result<()>{
     let _=fs::remove_file(&tmp);
     result
 }
+/// Rendering is managed by the platform WebView. We report its policy, not
+/// a GPU detection result, and do not override engine arguments or OS policy.
+fn hardware_acceleration_summary() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Hardware acceleration: Automatic (default; uses GPU where supported) · Actual GPU activity not measured"
+    } else {
+        "Hardware acceleration: System-managed (platform default) · Actual GPU activity not measured"
+    }
+}
 struct State { value:Record, stored:Option<Record>, writable:bool, notice:&'static str }
 #[derive(Clone)]
 pub struct Preferences { path:Option<PathBuf>, state:Arc<Mutex<State>> }
@@ -54,7 +63,7 @@ impl Preferences {
         let Ok(s)=self.state.lock()else{return "Preferences unavailable".into()};
         let activity=if s.value.resource_saving{"Resource saving (foreground checks less often)"}else{"Standard (foreground checks only)"};
         let appearance=if s.value.high_contrast{"High contrast local panels"}else{"OLED black local panels"};
-        format!("Activity: {activity}\nAppearance: {appearance}\n{}",s.notice).trim_end().to_owned()
+        format!("Activity: {activity}\nAppearance: {appearance}\n{}\n{}",hardware_acceleration_summary(),s.notice).trim_end().to_owned()
     }
     pub fn set_resource_saving(&self,enabled:bool)->bool{self.set(|v|v.resource_saving=enabled)}
     pub fn set_high_contrast(&self,enabled:bool)->bool{self.set(|v|v.high_contrast=enabled)}
@@ -71,6 +80,22 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn hardware_acceleration_reports_policy_without_writing_or_detecting(){
+        let mut nonce=[0u8;12];getrandom::fill(&mut nonce).unwrap();
+        let name:String=nonce.iter().map(|v|format!("{v:02x}")).collect();
+        let dir=std::env::temp_dir().join(format!("pidailey-hardware-test-{name}"));
+        fs::create_dir(&dir).unwrap();
+        let prefs=Preferences::load(Some(dir.clone()));
+        let summary=prefs.summary();
+        assert!(summary.contains("Actual GPU activity not measured"));
+        if cfg!(target_os = "windows") {
+            assert!(summary.contains("Hardware acceleration: Automatic (default; uses GPU where supported)"));
+        } else {
+            assert!(summary.contains("Hardware acceleration: System-managed (platform default)"));
+        }
+        assert!(!dir.join("desktop-preferences.v1.json").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test] fn preferences_default_and_reversible_local_updates(){
         let mut nonce=[0u8;12];getrandom::fill(&mut nonce).unwrap();
         let name:String=nonce.iter().map(|v|format!("{v:02x}")).collect();

@@ -2,7 +2,7 @@
 //! bounded single remote child, never a privileged chrome surface.
 //! No IPC, hooks into browser content, extra renderer or polling timer.
 //! See Microsoft DWM customframe and Snap Layouts guidance.
-use crate::{titlebar_layout::{self, Layout, Rect as LayoutRect}, updates::Reachability};
+use crate::{titlebar_layout::{self, ButtonPlacement, Geometry, Rect as LayoutRect}, updates::Reachability};
 use std::{cell::Cell, ffi::c_void, mem::size_of, ptr::{null, null_mut}, rc::Rc};
 use tauri::{menu::Menu, Manager, PhysicalPosition, Window};
 use windows_sys::Win32::{
@@ -19,6 +19,9 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+
+#[path = "windows_corners.rs"]
+mod windows_corners;
 
 const HEADER_SUBCLASS: usize = 0x6d00;
 const MENU_ID: u16 = 0x6d01;
@@ -52,6 +55,10 @@ struct State {
     status: Cell<Reachability>,
     logo: HWND,
     terminal: HWND,
+    logo_placement: Cell<ButtonPlacement>,
+    terminal_placement: Cell<ButtonPlacement>,
+    last_geometry: Cell<Option<Geometry>>,
+    placing: Cell<bool>,
     caption_font: Option<CaptionFont>,
     // Native original HWND style restored if DWM/glass setup fails.
     old_style: isize,
@@ -63,13 +70,13 @@ fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collec
 fn rgb(r: u8, g: u8, b: u8) -> u32 { r as u32 | ((g as u32) << 8) | ((b as u32) << 16) }
 
 unsafe fn dpi(hwnd: HWND) -> u32 { let d=GetDpiForWindow(hwnd); if d==0 {96} else {d.clamp(48,768)} }
-unsafe fn frame_height(hwnd: HWND) -> i32 {
-    let dpi = dpi(hwnd);
+unsafe fn frame_height_for(dpi: u32) -> i32 {
     let top = GetSystemMetricsForDpi(SM_CYCAPTION, dpi)
         + GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
         + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
     titlebar_layout::scale(36, dpi).max(top)
 }
+unsafe fn frame_height(hwnd: HWND) -> i32 { frame_height_for(dpi(hwnd)) }
 unsafe fn contrast() -> Option<bool> {
     let mut hc = HIGHCONTRASTW::default();
     hc.cbSize = size_of::<HIGHCONTRASTW>() as u32;
@@ -82,6 +89,20 @@ unsafe fn palette() -> (u32, u32, bool) {
 }
 unsafe fn set_dwm_color(hwnd: HWND, attribute: u32, color: u32) -> bool {
     DwmSetWindowAttribute(hwnd, attribute, (&color as *const u32).cast(), size_of::<u32>() as u32) >= 0
+}
+// Prefer the compositor-owned small radius. It is a hint rather than a
+// geometry change: DWM retains the native resize hit targets, shadows,
+// maximized and snapped window policy. Windows 10 does not support this
+// attribute; only the separately gated Win10 client path may apply a
+// minimal region after the native request is rejected.
+unsafe fn request_small_corners(hwnd: HWND) {
+    let preference = DWMWCP_ROUNDSMALL;
+    if DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+        (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+        size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+    ) < 0 { windows_corners::install(hwnd); }
 }
 unsafe fn paint_colors(hwnd: HWND) -> bool {
     let (bg,fg,hc) = palette();
@@ -112,31 +133,68 @@ unsafe fn caption_left(hwnd: HWND, width:i32) -> Option<i32> {
     let x=outer.left.saturating_add(bounds.left).saturating_sub(origin.x);
     (0 < x && x < width).then_some(x)
 }
-unsafe fn dimensions(hwnd: HWND) -> Layout {
+unsafe fn geometry_for(hwnd: HWND, d:u32, height:i32) -> Geometry {
     let width = client(hwnd).right.max(0);
-    let fallback = width.saturating_sub(GetSystemMetricsForDpi(SM_CXSIZE,dpi(hwnd)).max(1)*3);
-    titlebar_layout::layout(width,frame_height(hwnd),dpi(hwnd),caption_left(hwnd,width).unwrap_or(fallback))
+    let fallback = width.saturating_sub(GetSystemMetricsForDpi(SM_CXSIZE,d).max(1)*3);
+    let actual = caption_left(hwnd,width);
+    Geometry {
+        layout: titlebar_layout::layout(width,height,d,actual.unwrap_or(fallback)),
+        dpi: d,
+        measured: actual.is_some(),
+        renderable: IsWindowVisible(hwnd)!=0 && IsIconic(hwnd)==0,
+    }
+}
+unsafe fn geometry(hwnd: HWND) -> Geometry {
+    let d=dpi(hwnd);
+    geometry_for(hwnd,d,frame_height_for(d))
 }
 fn win_rect(r:LayoutRect) -> RECT { RECT {left:r.left,top:r.top,right:r.right,bottom:r.bottom} }
-unsafe fn set_button(hwnd:HWND, r:Option<LayoutRect>) {
-    if hwnd.is_null() {return;}
-    if let Some(r)=r {
-        SetWindowPos(hwnd,null_mut(),r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);
-    } else { ShowWindow(hwnd,SW_HIDE); }
+fn layout_rect(r:RECT) -> LayoutRect { LayoutRect {left:r.left,top:r.top,right:r.right,bottom:r.bottom} }
+unsafe fn set_button(hwnd:HWND, cache:&Cell<ButtonPlacement>, r:Option<LayoutRect>) -> bool {
+    if hwnd.is_null() {return false;}
+    if cache.get()==ButtonPlacement::desired(r) {return true;}
+    let ok = if let Some(r)=r {
+        SetWindowPos(hwnd,null_mut(),r.left,r.top,r.width(),r.height(),SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW)!=0
+    } else {
+        SetWindowPos(hwnd,null_mut(),0,0,0,0,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE|SWP_HIDEWINDOW)!=0
+    };
+    cache.set(ButtonPlacement::after(r,ok));
+    if ok && r.is_none() { RemovePropW(hwnd,BUTTON_HOVER_PROP.as_ptr()); }
+    ok
+}
+unsafe fn apply_geometry(hwnd:HWND,s:&State,g:Geometry) {
+    if !s.enabled.get()||s.placing.replace(true){return}
+    // Both WM_SIZE and WM_WINDOWPOSCHANGED may describe the same placement.
+    // A failed native move is never cached: give the whole frame back to DWM
+    // rather than leave a misplaced child over system controls.
+    let placed=set_button(s.logo,&s.logo_placement,g.logo()) &&
+        set_button(s.terminal,&s.terminal_placement,g.terminal());
+    s.placing.set(false);
+    if !placed { fallback(hwnd,s);return; }
+    let previous=s.last_geometry.replace(Some(g));
+    if previous!=Some(g) {
+        if g.renderable {
+            let rect=win_rect(g.layout.header);
+            InvalidateRect(hwnd,&rect,0);
+            if previous.is_none_or(|old| !old.renderable || old.dpi!=g.dpi) {
+                InvalidateRect(s.logo,null(),0);InvalidateRect(s.terminal,null(),0);
+            }
+        } else if previous.is_some_and(|old| old.renderable) {
+            // Parent hide/minimize may not deliver a leave to hidden children.
+            RemovePropW(s.logo,BUTTON_HOVER_PROP.as_ptr());
+            RemovePropW(s.terminal,BUTTON_HOVER_PROP.as_ptr());
+        }
+    }
 }
 unsafe fn layout_buttons(hwnd:HWND,s:&State) {
-    if !s.enabled.get(){return}
-    let l=dimensions(hwnd);
-    set_button(s.logo,(!l.logo.is_empty()).then_some(l.logo));
-    // Never expose an estimated terminal rectangle over system buttons while visible.
-    let measured=IsWindowVisible(hwnd)==0||caption_left(hwnd,client(hwnd).right).is_some();
-    set_button(s.terminal,if measured{l.terminal}else{None});
-    let rect=win_rect(l.header);
-    InvalidateRect(hwnd,&rect,0);
+    if s.enabled.get(){apply_geometry(hwnd,s,geometry(hwnd));}
 }
 unsafe fn fallback(hwnd:HWND,s:&State) {
     if !s.enabled.replace(false){return}
     ShowWindow(s.logo,SW_HIDE); ShowWindow(s.terminal,SW_HIDE);
+    s.logo_placement.set(ButtonPlacement::Unknown);
+    s.terminal_placement.set(ButtonPlacement::Unknown);
+    s.last_geometry.set(None);
     let _=extend(hwnd,0);
     let _=set_dwm_color(hwnd,35,0xffff_ffff);
     let _=set_dwm_color(hwnd,36,0xffff_ffff);
@@ -189,22 +247,22 @@ unsafe fn dot(hdc:HDC,cx:i32,cy:i32,rad:i32,bg:u32,fg:u32) {
         }
     }
 }
-unsafe fn paint_header(hwnd:HWND,s:&State) {
-    let l=dimensions(hwnd);
+unsafe fn paint_header(hwnd:HWND,s:&State,g:Geometry) {
+    let l=g.layout;
     let mut ps=PAINTSTRUCT::default();
     let dc=BeginPaint(hwnd,&mut ps);
     if dc.is_null(){EndPaint(hwnd,&ps);return}
-    let (bg,fg,hc)=palette();
-    let mut rect=win_rect(l.header);
-    // Do not touch DWM-owned caption button rectangle.
-    rect.right=rect.right.min(l.caption_left);
-    if rect.right>rect.left && rect.bottom>rect.top {
+    // Bound buffer allocation to the actual invalidated rectangle, in
+    // physical client pixels, never the remote child or DWM caption buttons.
+    if let Some(damage)=g.damage(layout_rect(ps.rcPaint)) {
+        let rect=win_rect(damage);
+        let (bg,fg,hc)=palette();
         let mut buffer_dc=null_mut();
         let buffer=if s.buffers {BeginBufferedPaint(dc,&rect,BPBF_TOPDOWNDIB,null(),&mut buffer_dc)} else {0};
         let target=if buffer!=0&&!buffer_dc.is_null(){buffer_dc}else{dc};
         fill(target,&rect,bg);
-        if let Some(r)=l.server {
-            let d=dpi(hwnd);
+        if let Some(r)=l.server.filter(|r| g.measured && g.renderable && r.intersection(damage).is_some()) {
+            let d=g.dpi;
             let cx=r.left+titlebar_layout::scale(7,d);
             let cy=(r.top+r.bottom)/2;
             dot(target,cx,cy,titlebar_layout::scale(4,d),bg,if hc{fg}else{status_color(s.status.get())});
@@ -214,7 +272,7 @@ unsafe fn paint_header(hwnd:HWND,s:&State) {
             text(target,&mut tr,label,fg,d,s.caption_font.is_some());
         }
         if buffer!=0 {
-            if !buffer_dc.is_null(){let _=BufferedPaintSetAlpha(buffer,&rect,255);let _=EndBufferedPaint(buffer,1);}
+            if !buffer_dc.is_null(){let _=BufferedPaintSetAlpha(buffer,null(),255);let _=EndBufferedPaint(buffer,1);}
             else {let _=EndBufferedPaint(buffer,0);}
         }
     }
@@ -255,12 +313,13 @@ unsafe extern "system" fn button_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usi
             if GetPropW(hwnd,BUTTON_HOVER_PROP.as_ptr()).is_null(){
                 let mut track=TRACKMOUSEEVENT {cbSize:size_of::<TRACKMOUSEEVENT>() as u32,dwFlags:TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};
                 if TrackMouseEvent(&mut track)!=0 {
-                    SetPropW(hwnd,BUTTON_HOVER_PROP.as_ptr(),1usize as *mut c_void);
-                    InvalidateRect(hwnd,null(),0);
+                    if SetPropW(hwnd,BUTTON_HOVER_PROP.as_ptr(),1usize as *mut c_void)!=0 {
+                        InvalidateRect(hwnd,null(),0);
+                    }
                 }
             }
         }
-        WM_MOUSELEAVE=>{RemovePropW(hwnd,BUTTON_HOVER_PROP.as_ptr());InvalidateRect(hwnd,null(),0);}
+        WM_MOUSELEAVE=>{if !RemovePropW(hwnd,BUTTON_HOVER_PROP.as_ptr()).is_null(){InvalidateRect(hwnd,null(),0);}}
         WM_NCDESTROY=>{RemovePropW(hwnd,BUTTON_HOVER_PROP.as_ptr());RemoveWindowSubclass(hwnd,Some(button_proc),id);}
         _=>{}
     }
@@ -314,20 +373,38 @@ unsafe extern "system" fn host_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usize
             let result=DefSubclassProc(hwnd,msg,w,l);
             if result!=HTCLIENT as isize{return result}
             let mut pt=POINT{x:(l as u16 as i16) as i32,y:((l as usize>>16) as u16 as i16) as i32};
-            if ScreenToClient(hwnd,&mut pt)!=0&&pt.y>=0&&pt.y<frame_height(hwnd) {
-                let layout=dimensions(hwnd);
-                let hit=|r:LayoutRect|pt.x>=r.left&&pt.x<r.right&&pt.y>=r.top&&pt.y<r.bottom;
-                if hit(layout.logo)||layout.terminal.is_some_and(hit){return HTCLIENT as isize;}
-                if pt.x<layout.caption_left{return HTCAPTION as isize;}
+            let d=dpi(hwnd);
+            let height=frame_height_for(d);
+            // Avoid DWM caption measurement for pointer traffic over web content.
+            if ScreenToClient(hwnd,&mut pt)!=0&&pt.y>=0&&pt.y<height {
+                let g=geometry_for(hwnd,d,height);
+                let hit=|r:LayoutRect|r.contains(pt.x,pt.y);
+                // Never treat a hidden/unmeasured terminal as a hit target.
+                if g.logo().is_some_and(hit)||g.terminal().is_some_and(hit){return HTCLIENT as isize;}
+                if g.measured && pt.x<g.layout.caption_left{return HTCAPTION as isize;}
             }
             return result;
         }
         WM_PAINT=>{
+            // SetWindowPos can synchronously dispatch owner-draw/paint. Never
+            // re-enter child placement. The outer pass will invalidate fresh
+            // geometry after successful placement.
+            if s.placing.get() {
+                s.last_geometry.set(None);
+                let mut ps=PAINTSTRUCT::default();BeginPaint(hwnd,&mut ps);EndPaint(hwnd,&ps);return 0;
+            }
             // The DWM rectangle is undefined for minimized/hidden windows.
             // If it cannot be measured when actually drawable, restore the
             // complete native frame instead of covering system controls.
-            if IsWindowVisible(hwnd)!=0&&IsIconic(hwnd)==0&&caption_left(hwnd,client(hwnd).right).is_none() {
-                ShowWindow(s.terminal,SW_HIDE);
+            let g=geometry(hwnd);
+            if g.renderable&&!g.measured {
+                s.last_geometry.set(None);
+                s.placing.set(true);
+                let hidden=set_button(s.terminal,&s.terminal_placement,None);
+                s.placing.set(false);
+                if !hidden {
+                    fallback(hwnd,&s);return DefSubclassProc(hwnd,msg,w,l);
+                }
                 if !s.bounds_retry_used.replace(true)&&s.retry_message!=0&&PostMessageW(hwnd,s.retry_message,0,0)!=0 {
                     let mut ps=PAINTSTRUCT::default();BeginPaint(hwnd,&mut ps);EndPaint(hwnd,&ps);return 0;
                 }
@@ -335,7 +412,14 @@ unsafe extern "system" fn host_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usize
                 return DefSubclassProc(hwnd,msg,w,l);
             }
             s.bounds_retry_used.set(false);
-            paint_header(hwnd,&s);
+            // DWM may update caption bounds during reveal without another
+            // size event. Reconcile the same measured snapshot before paint;
+            // cached successful placements make the steady path a no-op.
+            if g.renderable && g.measured {
+                apply_geometry(hwnd,&s,g);
+                if !s.enabled.get(){return DefSubclassProc(hwnd,msg,w,l);}
+            }
+            paint_header(hwnd,&s,g);
             return 0;
         }
         WM_DRAWITEM if l!=0=>{
@@ -355,7 +439,7 @@ unsafe extern "system" fn host_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usize
                 return 0;
             }
         }
-        WM_SIZE|WM_WINDOWPOSCHANGED=>{
+        WM_SIZE|WM_WINDOWPOSCHANGED|WM_SHOWWINDOW=>{
             let r=DefSubclassProc(hwnd,msg,w,l);
             if s.enabled.get(){layout_buttons(hwnd,&s);}return r;
         }
@@ -363,13 +447,20 @@ unsafe extern "system" fn host_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usize
             let r=DefSubclassProc(hwnd,msg,w,l);
             if s.enabled.get() {
                 if !extend(hwnd,frame_height(hwnd))||!paint_colors(hwnd){fallback(hwnd,&s);}
-                else{layout_buttons(hwnd,&s);}
+                else{
+                    // Theme and DPI events must repaint even if geometry is identical.
+                    s.last_geometry.set(None);
+                    layout_buttons(hwnd,&s);
+                    if s.enabled.get() {
+                        InvalidateRect(s.logo,null(),0);InvalidateRect(s.terminal,null(),0);
+                    }
+                }
             }
             return r;
         }
         WM_NCACTIVATE=>{
             let r=DefSubclassProc(hwnd,msg,w,l);
-            if s.enabled.get(){let rect=win_rect(dimensions(hwnd).header);InvalidateRect(hwnd,&rect,0);}return r;
+            if s.enabled.get(){let g=geometry(hwnd);if g.renderable{let rect=win_rect(g.layout.header);InvalidateRect(hwnd,&rect,0);}}return r;
         }
         _=>{}
     }
@@ -391,6 +482,7 @@ pub fn install(window:&Window,menu:&Menu<tauri::Wry>)->bool{
         if hwnd.is_null() {return false}
         let mut composition=0;
         if DwmIsCompositionEnabled(&mut composition)<0||composition==0{return false}
+        request_small_corners(hwnd);
         let logo=button(hwnd,MENU_ID,"Pidailey menu");
         let terminal=button(hwnd,TERMINAL_ID,"Open Pidailey SDK terminal");
         if logo.is_null()||terminal.is_null() {
@@ -399,7 +491,7 @@ pub fn install(window:&Window,menu:&Menu<tauri::Wry>)->bool{
         let old_style=GetWindowLongPtrW(hwnd,GWL_STYLE);
         let buffers=BufferedPaintInit()>=0;
         let retry_message=RegisterWindowMessageW(wide("Pidailey.NativeChrome.BoundsRetry.1").as_ptr());
-        let s=Rc::new(State{window:window.clone(),menu:menu.clone(),enabled:Cell::new(true),status:Cell::new(Reachability::Unknown),logo,terminal,caption_font:CaptionFont::register(),old_style,buffers,retry_message,bounds_retry_used:Cell::new(false)});
+        let s=Rc::new(State{window:window.clone(),menu:menu.clone(),enabled:Cell::new(true),status:Cell::new(Reachability::Unknown),logo,terminal,logo_placement:Cell::new(ButtonPlacement::Unknown),terminal_placement:Cell::new(ButtonPlacement::Unknown),last_geometry:Cell::new(None),placing:Cell::new(false),caption_font:CaptionFont::register(),old_style,buffers,retry_message,bounds_retry_used:Cell::new(false)});
         let raw=Rc::into_raw(s.clone());
         if SetWindowSubclass(hwnd,Some(host_proc),HEADER_SUBCLASS,raw as usize)==0 {
             drop(Rc::from_raw(raw));if buffers{let _=BufferedPaintUnInit();}
@@ -410,7 +502,7 @@ pub fn install(window:&Window,menu:&Menu<tauri::Wry>)->bool{
             fallback(hwnd,&s);return false
         }
         frame_changed(hwnd);layout_buttons(hwnd,&s);
-        true
+        s.enabled.get()
     }
 }
 pub fn header_height(window:&Window)->u32{
@@ -424,7 +516,15 @@ pub fn set_status(window:&Window,reachability:Reachability){
     unsafe{
         if let Some(s)=state(hwnd){
             if s.enabled.get()&&s.status.replace(reachability)!=reachability {
-                let rect=win_rect(dimensions(hwnd).header);InvalidateRect(hwnd,&rect,0);
+                let g=geometry(hwnd);
+                // Store status even when hidden; repaint only the current
+                // measured status rectangle, never the whole title bar.
+                if g.renderable {
+                    let region=if g.measured {g.layout.server} else {Some(g.layout.header)};
+                    if let Some(region)=region {
+                        let rect=win_rect(region);InvalidateRect(hwnd,&rect,0);
+                    }
+                }
             }
         }
     }

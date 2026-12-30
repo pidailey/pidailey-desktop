@@ -32,6 +32,18 @@ impl Rect {
         self.width() == 0 || self.height() == 0
     }
 
+    /// Half-open physical damage intersection; adjacent rectangles never
+    /// trigger a repaint of the neighbouring native caption.
+    pub fn intersection(self, other: Rect) -> Option<Rect> {
+        let rect = Rect {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        };
+        (!rect.is_empty()).then_some(rect)
+    }
+
     /// Half-open hit testing: adjoining boxes never share a pixel.
     pub fn contains(self, x: i32, y: i32) -> bool {
         !self.is_empty() && x >= self.left && x < self.right && y >= self.top && y < self.bottom
@@ -45,6 +57,48 @@ pub struct Layout {
     pub server: Option<Rect>,
     pub header: Rect,
     pub caption_left: i32,
+}
+
+/// Cache only successful native moves/hides. Unknown (including failure)
+/// never suppresses a later attempt. None is an authoritative hidden control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ButtonPlacement {
+    #[default]
+    Unknown,
+    Hidden,
+    Visible(Rect),
+}
+impl ButtonPlacement {
+    pub fn desired(rect: Option<Rect>) -> Self {
+        match rect { Some(r) => Self::Visible(r), None => Self::Hidden }
+    }
+    pub fn after(rect: Option<Rect>, succeeded: bool) -> Self {
+        if succeeded { Self::desired(rect) } else { Self::Unknown }
+    }
+}
+
+/// One physical geometry snapshot for the caption event. Only measured
+/// caption controls can expose the right-hand custom terminal. Visibility and
+/// DPI are part of the redraw key even if pixel rectangles happen to match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Geometry {
+    pub layout: Layout,
+    pub dpi: u32,
+    pub measured: bool,
+    pub renderable: bool,
+}
+impl Geometry {
+    pub fn logo(self) -> Option<Rect> {
+        (!self.layout.logo.is_empty()).then_some(self.layout.logo)
+    }
+    pub fn terminal(self) -> Option<Rect> {
+        if self.measured && self.renderable { self.layout.terminal } else { None }
+    }
+    pub fn damage(self, damage: Rect) -> Option<Rect> {
+        let mut header = self.layout.header;
+        header.right = header.right.min(self.layout.caption_left);
+        header.intersection(damage)
+    }
 }
 
 /// Scale device-independent pixels to physical pixels exactly once, rounding
@@ -287,5 +341,44 @@ mod tests {
             }
         }
         assert_inside(layout(i32::MAX, i32::MAX, u32::MAX, i32::MAX), u32::MAX);
+    }
+}
+
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect { Rect {left,top,right,bottom} }
+
+    #[test]
+    fn successful_placement_deduplicates_and_failure_is_never_cached() {
+        let desired=Some(r(10,0,42,36));
+        assert_ne!(ButtonPlacement::Unknown,ButtonPlacement::desired(desired));
+        assert_eq!(ButtonPlacement::after(desired,true),ButtonPlacement::desired(desired));
+        assert_eq!(ButtonPlacement::after(None,true),ButtonPlacement::Hidden);
+        assert_eq!(ButtonPlacement::after(desired,false),ButtonPlacement::Unknown);
+        assert_eq!(ButtonPlacement::after(None,false),ButtonPlacement::Unknown);
+    }
+
+    #[test]
+    fn one_snapshot_gates_terminal_and_preserves_fresh_dpi_visibility() {
+        let visible=Geometry{layout:layout(1280,36,96,1140),dpi:96,renderable:true,measured:true};
+        assert!(visible.terminal().is_some());
+        let hidden=Geometry{renderable:false,..visible};
+        assert!(hidden.terminal().is_none());
+        let unknown=Geometry{measured:false,..visible};
+        assert!(unknown.terminal().is_none());
+        assert_ne!(visible,hidden);
+        assert_ne!(visible,Geometry{dpi:120,..visible});
+    }
+
+    #[test]
+    fn repaint_damage_is_bounded_to_custom_header_not_webview_or_native_buttons() {
+        let g=Geometry{layout:layout(1280,36,96,1140),dpi:96,renderable:true,measured:true};
+        assert_eq!(g.damage(r(1120,20,1200,80)),Some(r(1120,20,1140,36)));
+        assert_eq!(g.damage(r(1140,0,1280,36)),None);
+        assert_eq!(g.damage(r(0,36,1200,90)),None);
+        assert_eq!(g.damage(r(130,2,140,12)),Some(r(130,2,140,12)));
     }
 }

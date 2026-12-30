@@ -3,15 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
   <title>Pidailey</title>
   <link rel="stylesheet" href="fallback.css">
 </head>
 <body>
-  <main>
-    <img src="icon.png" width="64" height="64" alt="Pidailey">
-    <h1>Pidailey</h1>
-    <p>Open Workflow or Console from the application menu.</p>
-    <p>An internet connection is required.</p>
+  <main aria-label="Pidailey workspace launcher">
+    <img src="icon.png" width="72" height="72" alt="Pidailey">
+    <h1>Open a workspace</h1>
+    <p>Choose Workflow or Console from the Pidailey menu.</p>
+    <div class="connection-tip">
+      <span>Connection</span>
+      <p>Internet access is required. If connection fails, open Connection diagnostics from Desktop tools.</p>
+    </div>
   </main>
 </body>
 </html>

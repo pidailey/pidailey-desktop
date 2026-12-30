@@ -105,16 +105,29 @@ struct NotificationUi {
     status: MenuItem<tauri::Wry>,
     toggle: MenuItem<tauri::Wry>,
     tray: Option<(MenuItem<tauri::Wry>, MenuItem<tauri::Wry>)>,
+    // Native menu handles share one non-secret last-rendered state. PairCode
+    // is always refreshed and never copied into this cache.
+    rendered: Arc<Mutex<Option<(std::mem::Discriminant<notifications::Display>, bool)>>>,
 }
 impl NotificationUi {
     fn apply(&self, display: notifications::Display, enabled: bool) {
+        let key = (!matches!(&display, notifications::Display::PairCode(_)))
+            .then(|| (std::mem::discriminant(&display), enabled));
+        if key.is_some() && self.rendered.lock().ok().is_some_and(|rendered| *rendered == key) {
+            return;
+        }
         let label = display.label();
-        let action = if enabled { "Disable notifications" } else { "Enable notifications" };
-        let _ = self.status.set_text(&label);
-        let _ = self.toggle.set_text(action);
+        let action = if enabled { "Disable notifications" } else { "Enable notifications…" };
+        // Do not hold a lock while calling UI operations. A failed setter is
+        // retried on a later publish; it must not be recorded as rendered.
+        let mut rendered = self.status.set_text(&label).is_ok();
+        rendered &= self.toggle.set_text(action).is_ok();
         if let Some((status, toggle)) = &self.tray {
-            let _ = status.set_text(&label);
-            let _ = toggle.set_text(action);
+            rendered &= status.set_text(&label).is_ok();
+            rendered &= toggle.set_text(action).is_ok();
+        }
+        if let Ok(mut previous) = self.rendered.lock() {
+            *previous = if rendered { key } else { None };
         }
     }
 }
@@ -360,15 +373,15 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
     let browser = MenuItemBuilder::with_id("tray_browser", "Open in browser").build(app)?;
     let notification_status = MenuItemBuilder::with_id("tray_notification_status", "Notifications — Off")
         .enabled(false).build(app)?;
-    let notification_toggle = MenuItemBuilder::with_id("tray_notification_toggle", "Enable notifications").build(app)?;
-    let notification_pair = MenuItemBuilder::with_id("tray_notification_pair", "Open pairing settings").build(app)?;
+    let notification_toggle = MenuItemBuilder::with_id("tray_notification_toggle", "Enable notifications…").build(app)?;
+    let notification_pair = MenuItemBuilder::with_id("tray_notification_pair", "Open Workflow for pairing").build(app)?;
+    let notification_center = MenuItemBuilder::with_id("tray_desktop_notifications", "Notification center").build(app)?;
     let terminal = IconMenuItemBuilder::with_id("tray_terminal", "Open Pidailey SDK terminal").icon(terminal_menu_icon()).build(app)?;
     #[cfg(target_os = "macos")]
     let _ = terminal.set_icon_templated(Some(terminal_menu_icon()));
     let tools = SubmenuBuilder::new(app, "Desktop tools")
         .item(&MenuItemBuilder::with_id("tray_desktop_settings", "Settings").build(app)?)
         .item(&MenuItemBuilder::with_id("tray_desktop_sdk", "Python SDK").build(app)?)
-        .item(&MenuItemBuilder::with_id("tray_desktop_notifications", "Notification center").build(app)?)
         .item(&MenuItemBuilder::with_id("tray_desktop_downloads", "Downloads").build(app)?)
         .item(&MenuItemBuilder::with_id("tray_allow_download", "Allow next website download (90 sec)").build(app)?)
         .item(&MenuItemBuilder::with_id("tray_connection_diagnostics", "Connection diagnostics").build(app)?)
@@ -388,8 +401,10 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
         .item(&browser)
         .separator()
         .item(&notification_status)
+        .item(&notification_center)
         .item(&notification_toggle)
         .item(&notification_pair)
+        .separator()
         .item(&terminal)
         .item(&tools)
         .separator()
@@ -477,8 +492,9 @@ fn main() {
                 .accelerator("CmdOrCtrl+Q").build(app)?;
             let notification_status = MenuItemBuilder::with_id("notification_status", "Notifications — Off")
                 .enabled(false).build(app)?;
-            let notification_toggle = MenuItemBuilder::with_id("notification_toggle", "Enable notifications").build(app)?;
-            let notification_pair = MenuItemBuilder::with_id("notification_pair", "Open pairing settings").build(app)?;
+            let notification_toggle = MenuItemBuilder::with_id("notification_toggle", "Enable notifications…").build(app)?;
+            let notification_pair = MenuItemBuilder::with_id("notification_pair", "Open Workflow for pairing").build(app)?;
+            let notification_center = MenuItemBuilder::with_id("desktop_notifications", "Notification center").build(app)?;
             let terminal = IconMenuItemBuilder::with_id("terminal", "Open Pidailey SDK terminal").icon(terminal_menu_icon())
                 .accelerator("CmdOrCtrl+Shift+T").build(app)?;
             #[cfg(target_os = "macos")]
@@ -486,7 +502,6 @@ fn main() {
             let tools = SubmenuBuilder::new(app, "Desktop tools")
                 .item(&MenuItemBuilder::with_id("desktop_settings", "Settings").build(app)?)
                 .item(&MenuItemBuilder::with_id("desktop_sdk", "Python SDK").build(app)?)
-                .item(&MenuItemBuilder::with_id("desktop_notifications", "Notification center").build(app)?)
                 .item(&MenuItemBuilder::with_id("desktop_downloads", "Downloads").accelerator("CmdOrCtrl+J").build(app)?)
                 .item(&MenuItemBuilder::with_id("allow_download", "Allow next website download (90 sec)").accelerator("CmdOrCtrl+Shift+D").build(app)?)
                 .item(&MenuItemBuilder::with_id("connection_diagnostics", "Connection diagnostics").build(app)?)
@@ -500,8 +515,9 @@ fn main() {
                 .separator()
                 .item(&refresh).item(&browser)
                 .separator()
-                .item(&notification_status).item(&notification_toggle).item(&notification_pair).item(&terminal)
-                .item(&tools)
+                .item(&notification_status).item(&notification_center).item(&notification_toggle).item(&notification_pair)
+                .separator()
+                .item(&terminal).item(&tools)
                 .separator()
                 .item(&hide).item(&quit)
                 .build()?;
@@ -525,7 +541,7 @@ fn main() {
                 .decorations(false)
                 .skip_taskbar(true)
                 .theme(Some(Theme::Dark))
-                .background_color(tauri::webview::Color(13, 13, 13, 255))
+                .background_color(tauri::webview::Color(0, 0, 0, 255))
                 .disable_javascript()
                 .devtools(false)
                 .on_navigation(startup_url)
@@ -685,6 +701,7 @@ fn main() {
                 status: notification_status,
                 toggle: notification_toggle,
                 tray: tray.as_ref().map(|t| (t.notification_status.clone(), t.notification_toggle.clone())),
+                rendered: Arc::new(Mutex::new(None)),
             };
             let notice_slot = Arc::new(Mutex::new(None::<notifications::Monitor>));
             let notice_publish_slot = notice_slot.clone();

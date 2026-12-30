@@ -8,19 +8,28 @@ The patch was reviewed against the public `pidailey/workflow` main commit `f807a
 
 Use [website-desktop-integration.patch](website-desktop-integration.patch) when
 shipping the current desktop integration together: revision header, native
-notification pairing/feed and browser-only OS-specific download button. It
+notification pairing/feed, browser-only OS-specific download button, and the
+compact desktop-only signed-in Workflow header, and shared premium
+visual and motion polish in both the browser and desktop. It
 **supersedes** the standalone `website-ui-revision.patch` for this combined
 release; do not apply both to the same checkout.
 
 - Pinned review base: `pidailey/workflow` commit
   `f807ab28235b03962339281937a0498634525c11`.
 - SHA-256 of the combined patch:
-  `4d7a4f6364f6f4b51711a1765a0d5b78a5ca6057a797e5f8f41452c3f1cfe7c5`
-  (22 paths, exact patch and file readback verified).
+  `74afae0af8af9e25ca9a2351883cf84d598ff276247c498d8f4ff623710af81f`
+  (28 paths; original backend, migrations, notification and browser CTA
+  sections preserved. Exact Portal, Console motion and package source
+  readback reviewed; the normal scheduled deployment must reconcile any drift).
 - The six focused suites passed on the exact source, including existing Portal
   authentication/permissions, Console monitor and both UIs, 49 notification
   route/SQL checks and 11 browser-platform/desktop-marker checks. Notification
   route tests use a synthetic local session/grant fixture, not production users.
+  The combined compact and premium motion change passed 51 focused
+  controller, CSS, motion-stress and Console tests against exact applied
+  source. No browser compact marker or native scroll restoration in ordinary
+  browsers. Actual browser/WebView/device rendering and full website release
+  CI remain required.
 
 Re-read the latest website main and live versions before integrating. If any
 source or migration numbering has changed, reconcile the patch against actual
@@ -36,6 +45,16 @@ verified, without changing other credentials, bindings or provider settings.
 Full Access users pair through their existing authenticated Workflow
 Notifications panel; role/session changes revoke access, no provider recovery
 is performed by tray polling, and alerts contain no private run data.
+
+The desktop-only Workflow workspace removes the redundant website branding
+bar, retaining the existing workflow selector, bell and account controls as a
+floating group. Directional viewport scrolling hides downward and reveals
+upward with hysteresis; focus/open popovers stay visible, reduced motion is
+respected, and the narrow drawer menu remains available. Markers are purely
+cosmetic; the ordinary browser header, authentication, Console header and
+permissions remain in place. Shared motion, focus, and visual refinement
+are applied to both browser and desktop; optional scroll restoration remains
+desktop-only. No new provider fetch, timer, polling animation, or access gate.
 
 The download button is hidden by default and appears only on a supported
 desktop web browser, not within Tauri (a purely cosmetic marker). It links to

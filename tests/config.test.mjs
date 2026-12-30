@@ -222,7 +222,7 @@ test('native notifications remain opt-in, scoped and independent of remote IPC',
   assert.match(source, /\.bearer_auth\(bearer\)/);
   assert.doesNotMatch(source, /std::fs|File::create|cookie_store|println!|eprintln!/);
   assert.match(main, /notification_toggle/);
-  assert.match(main, /Open pairing settings/);
+  assert.match(main, /Open Workflow for pairing/);
   assert.match(main, /notice_monitor\.stop\(\)/);
 });
 

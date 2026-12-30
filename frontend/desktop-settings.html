@@ -1,5 +1,125 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"><title>Pidailey Desktop settings</title><link rel="stylesheet" href="desktop-settings.css"></head>
-<body><header><img src="icon.png" alt="Pidailey" width="36" height="36"><div><h1>Desktop</h1><p>Local preferences &amp; tools</p></div></header>
-<div class="layout"><nav aria-label="Settings sections"><a id="nav-settings" href="/desktop-panel-action/settings" aria-current="page">Settings</a><a id="nav-sdk" href="/desktop-panel-action/sdk">Python SDK</a><a id="nav-notifications" href="/desktop-panel-action/notifications">Notifications</a><a id="nav-downloads" href="/desktop-panel-action/downloads">Downloads</a><a id="nav-about" href="/desktop-panel-action/about">About</a><a id="nav-palette" href="/desktop-panel-action/palette">Command palette</a><a id="nav-diagnostics" href="/desktop-panel-action/diagnostics">Connection diagnostics</a></nav><main><section id="section-settings" aria-labelledby="title-settings"><h2 id="title-settings">Settings</h2><p class="hint">These preferences are local. Startup registration takes effect on a future login, subject to OS settings. Appearance applies to this local panel.</p><pre id="settings-summary" role="status" aria-live="polite">Loading local state…</pre><div class="actions"><a class="action" href="/desktop-panel-action/startup-enable">Register at login</a><a class="action" href="/desktop-panel-action/startup-disable">Remove startup registration</a><a class="action" href="/desktop-panel-action/resource-standard">Standard activity</a><a class="action" href="/desktop-panel-action/resource-saving">Battery / resource saving</a><a class="action" href="/desktop-panel-action/appearance-oled">OLED panels</a><a class="action" href="/desktop-panel-action/appearance-contrast">High-contrast panels</a></div></section><section id="section-sdk" hidden aria-labelledby="title-sdk"><h2 id="title-sdk">Python SDK</h2><p class="hint">Pidailey must be installed separately. Detection and checks run only when requested. No automatic installation.</p><pre id="sdk-summary" role="status" aria-live="polite">Loading local state…</pre><div class="actions"><a class="action" href="/desktop-panel-action/sdk-detect">Detect local SDK</a><a class="action" href="/desktop-panel-action/sdk-check-version">Check installed version</a><a class="action" href="/desktop-panel-action/sdk-check-latest">Compare public PyPI release</a><a class="action" href="/desktop-panel-action/terminal">Open SDK terminal</a></div></section><section id="section-notifications" hidden aria-labelledby="title-notifications"><h2 id="title-notifications">Notifications</h2><p class="hint">Notifications are opt-in. Pairing, resume and forgetting require an explicit action.</p><pre id="notifications-summary" role="status" aria-live="polite">Loading local state…</pre><div class="actions"><a class="action" href="/desktop-panel-action/notification-enable">Enable for this session</a><a class="action" href="/desktop-panel-action/notification-remember">Pair and remember securely</a><a class="action" href="/desktop-panel-action/notification-resume">Resume saved pairing</a><a class="action" href="/desktop-panel-action/notification-disable">Disable notifications</a><a class="action" href="/desktop-panel-action/notification-forget">Forget saved device</a><a class="action" href="/desktop-panel-action/notification-clear">Clear local center</a><a class="action" href="/desktop-panel-action/notification-open-workflow">Open Workflow</a><a class="action" href="/desktop-panel-action/notification-open-console">Open Console</a></div></section><section id="section-downloads" hidden aria-labelledby="title-downloads"><h2 id="title-downloads">Downloads</h2><p class="hint">Allow one website download, then click its website link within 90 seconds. Byte progress and cancellation after transfer starts are unavailable. Use your default browser if an in-app retry is blocked.</p><pre id="downloads-summary" role="status" aria-live="polite">Loading local state…</pre><div class="actions"><a class="action" href="/desktop-panel-action/download_allow_next">Allow next website download</a><a class="action" href="/desktop-panel-action/download_cancel_approval">Cancel unused approval</a><a class="action" href="/desktop-panel-action/download_open_folder">Open Downloads folder</a><a class="action" href="/desktop-panel-action/download_refresh">Refresh summary</a><a class="action" href="/desktop-panel-action/browser">Open in browser</a></div></section><section id="section-about" hidden aria-labelledby="title-about"><h2 id="title-about">About</h2><p class="hint">Pidailey Desktop. Created by Subhajit Maji.</p><pre id="about-summary" role="status" aria-live="polite">Loading local state…</pre><div class="actions"><a class="action" href="/desktop-panel-action/release_notes">Release notes</a><a class="action" href="/desktop-panel-action/feedback_draft">Open feedback draft</a></div></section><section id="section-palette" hidden aria-labelledby="title-palette"><h2 id="title-palette">Command palette</h2><p class="hint">Choose an action. All actions have fixed native handlers.</p><pre id="palette-summary" role="status" aria-live="polite">Loading local state…</pre><div class="actions"><a class="action" href="/desktop-panel-action/workflow">Open Workflow</a><a class="action" href="/desktop-panel-action/console">Open Console</a><a class="action" href="/desktop-panel-action/refresh">Refresh website</a><a class="action" href="/desktop-panel-action/browser">Open in browser</a><a class="action" href="/desktop-panel-action/terminal">Open SDK terminal</a><a class="action" href="/desktop-panel-action/notification_toggle">Toggle notifications</a><a class="action" href="/desktop-panel-action/retry_connection">Retry connection</a><a class="action" href="/desktop-panel-action/downloads">Downloads</a><a class="action" href="/desktop-panel-action/about">About</a><a class="action" href="/desktop-panel-action/settings">Settings</a></div></section><section id="section-diagnostics" hidden aria-labelledby="title-diagnostics"><h2 id="title-diagnostics">Connection diagnostics</h2><p class="hint">Only current public connection metadata. No session details or credentials.</p><pre id="diagnostics-summary" role="status" aria-live="polite">Loading local state…</pre><div class="actions"><a class="action" href="/desktop-panel-action/retry_connection">Retry foreground connection</a></div></section></main></div>
-<footer>Pidailey · Created by Subhajit Maji</footer></body></html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Pidailey Desktop settings</title>
+<link rel="stylesheet" href="desktop-settings.css">
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <header class="brand"><img src="icon.png" alt="" width="32" height="32"><h1>Pidailey <span>Desktop</span></h1></header>
+    <nav aria-label="Settings sections">
+      <div class="nav-label">Desktop</div>
+      <a id="nav-settings" href="/desktop-panel-action/settings" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg><span>Settings</span>
+      </a>
+      <a id="nav-sdk" href="/desktop-panel-action/sdk">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m7 9 3 3-3 3M13 15h4"/></svg><span>Python SDK</span>
+      </a>
+      <a id="nav-notifications" href="/desktop-panel-action/notifications">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8a6 6 0 0 0-12 0c0 7-2 7-2 9h16c0-2-2-2-2-9M10 20a2 2 0 0 0 4 0"/></svg><span>Notifications</span>
+      </a>
+      <a id="nav-downloads" href="/desktop-panel-action/downloads">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg><span>Downloads</span>
+      </a>
+      <a id="nav-about" href="/desktop-panel-action/about">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span>About</span>
+      </a>
+      <div class="nav-label">Tools</div>
+      <a id="nav-palette" href="/desktop-panel-action/palette">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 7H7a3 3 0 1 1 3-3v16a3 3 0 1 1-3-3h10a3 3 0 1 1-3 3V4a3 3 0 1 1 3 3H7"/></svg><span>Command palette</span>
+      </a>
+      <a id="nav-diagnostics" href="/desktop-panel-action/diagnostics">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Connection diagnostics</span>
+      </a>
+    </nav>
+    <footer>Created by Subhajit Maji</footer>
+  </aside>
+  <main>
+    <section id="section-settings" aria-labelledby="title-settings">
+      <div class="section-header"><h2 id="title-settings">Settings</h2><p class="hint">Local desktop preferences.</p></div>
+      <div class="state-panel"><h3>Current state</h3><pre id="settings-summary" role="status" aria-live="polite">Loading local state…</pre></div>
+      <h3 class="group-title">Preferences</h3>
+      <div class="group">
+        <div class="option-row"><div class="option-copy"><h4>Startup</h4><p>Applies at a future login, subject to OS settings.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/startup-enable">Register at login</a><a class="action" href="/desktop-panel-action/startup-disable" aria-label="Remove startup registration">Remove</a></div></div>
+        <div class="option-row"><div class="option-copy"><h4>Resource activity</h4><p>Reduce foreground checks when desired.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/resource-standard">Standard</a><a class="action" href="/desktop-panel-action/resource-saving">Resource saving</a></div></div>
+        <div class="option-row"><div class="option-copy"><h4>Appearance</h4><p>Applies to this local panel.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/appearance-oled">OLED</a><a class="action" href="/desktop-panel-action/appearance-contrast">High contrast</a></div></div>
+      </div>
+    </section>
+    <section id="section-sdk" hidden aria-labelledby="title-sdk">
+      <div class="section-header"><h2 id="title-sdk">Python SDK</h2><p class="hint">Install Pidailey separately. Checks are on request; no automatic installation.</p></div>
+      <div class="state-panel"><h3>SDK status</h3><pre id="sdk-summary" role="status" aria-live="polite">Loading local state…</pre></div>
+      <h3 class="group-title">SDK tools</h3>
+      <div class="group">
+        <div class="option-row"><div class="option-copy"><h4>Local SDK</h4><p>Detect the executable or verify its version.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/sdk-detect">Detect local SDK</a><a class="action" href="/desktop-panel-action/sdk-check-version">Check version</a></div></div>
+        <div class="option-row"><div class="option-copy"><h4>Public release</h4><p>Check the latest listed package.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/sdk-check-latest">Compare PyPI release</a></div></div>
+        <div class="option-row"><div class="option-copy"><h4>Terminal</h4><p>Open the local SDK command environment.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/terminal">Open SDK terminal</a></div></div>
+      </div>
+    </section>
+    <section id="section-notifications" hidden aria-labelledby="title-notifications">
+      <div class="section-header"><h2 id="title-notifications">Notifications</h2><p class="hint">Opt-in only. Pair, resume or forget a device explicitly.</p></div>
+      <div class="state-panel state-panel--local-status"><h3>Notification status</h3><pre id="notifications-summary" role="status" aria-live="polite" tabindex="0">Loading local state…</pre></div>
+      <h3 class="group-title">Pairing</h3>
+      <div class="group">
+        <div class="option-row"><div class="option-copy"><h4>This session</h4><p>Enable or disable notifications.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/notification-enable">Enable for session</a><a class="action" href="/desktop-panel-action/notification-disable">Disable</a></div></div>
+        <div class="option-row stack"><div class="option-copy"><h4>Saved device</h4><p>Securely remember, resume or forget this pairing.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/notification-remember">Pair and remember securely</a><a class="action" href="/desktop-panel-action/notification-resume">Resume saved pairing</a><a class="action" href="/desktop-panel-action/notification-forget">Forget saved device</a></div></div>
+      </div>
+      <h3 class="group-title">Local center</h3>
+      <div class="group">
+        <div class="option-row"><div class="option-copy"><h4>Recent notifications</h4><p>Clear the local center for this session.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/notification-clear">Clear local center</a></div></div>
+        <div class="option-row"><div class="option-copy"><h4>Workspace</h4><p>Open the related service.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/notification-open-workflow">Workflow</a><a class="action" href="/desktop-panel-action/notification-open-console">Console</a></div></div>
+      </div>
+    </section>
+    <section id="section-downloads" hidden aria-labelledby="title-downloads">
+      <div class="section-header"><h2 id="title-downloads">Downloads</h2><p class="hint">Allow one website download, then click its link within 90 seconds. Transfer byte progress and cancellation after transfer starts are unavailable.</p></div>
+      <div class="state-panel state-panel--local-status"><h3>Download status</h3><pre id="downloads-summary" role="status" aria-live="polite">Loading local state…</pre></div>
+      <h3 class="group-title">Download controls</h3>
+      <div class="group">
+        <div class="option-row stack"><div class="option-copy"><h4>Next website download</h4><p>Manage approval before the site's download is started.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/download_allow_next">Allow next website download</a><a class="action" href="/desktop-panel-action/download_cancel_approval">Cancel unused approval</a></div></div>
+        <div class="option-row"><div class="option-copy"><h4>Downloads folder</h4><p>View local files or refresh the summary.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/download_open_folder">Open folder</a><a class="action" href="/desktop-panel-action/download_refresh">Refresh summary</a></div></div>
+        <div class="option-row"><div class="option-copy"><h4>Retry in browser</h4><p>Use your default browser if an in-app retry is blocked.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/browser">Open in browser</a></div></div>
+      </div>
+    </section>
+    <section id="section-about" hidden aria-labelledby="title-about">
+      <div class="section-header"><h2 id="title-about">About</h2><p class="hint">Pidailey Desktop by Subhajit Maji.</p></div>
+      <div class="state-panel"><h3>Application</h3><pre id="about-summary" role="status" aria-live="polite">Loading local state…</pre></div>
+      <h3 class="group-title">Support</h3>
+      <div class="group">
+        <a class="action-link" href="/desktop-panel-action/release_notes"><span>Release notes</span><span class="arrow" aria-hidden="true"></span></a>
+        <a class="action-link" href="/desktop-panel-action/feedback_draft"><span>Open feedback draft</span><span class="arrow" aria-hidden="true"></span></a>
+      </div>
+    </section>
+    <section id="section-palette" hidden aria-labelledby="title-palette">
+      <div class="section-header"><h2 id="title-palette">Command palette</h2><p class="hint">Run a fixed native action.</p></div>
+      <div class="state-panel"><h3>Action policy</h3><pre id="palette-summary" role="status" aria-live="polite">Loading local state…</pre></div>
+      <h3 class="group-title">Workspace</h3>
+      <div class="group action-list">
+        <a class="action-link" href="/desktop-panel-action/workflow"><span>Open Workflow</span><span class="arrow" aria-hidden="true"></span></a>
+        <a class="action-link" href="/desktop-panel-action/console"><span>Open Console</span><span class="arrow" aria-hidden="true"></span></a>
+        <a class="action-link" href="/desktop-panel-action/refresh"><span>Refresh website</span><span class="arrow" aria-hidden="true"></span></a>
+        <a class="action-link" href="/desktop-panel-action/browser"><span>Open in browser</span><span class="arrow" aria-hidden="true"></span></a>
+      </div>
+      <h3 class="group-title">Desktop tools</h3>
+      <div class="group action-list">
+        <a class="action-link" href="/desktop-panel-action/terminal"><span>Open SDK terminal</span><span class="arrow" aria-hidden="true"></span></a>
+        <a class="action-link" href="/desktop-panel-action/notification_toggle"><span>Toggle notifications</span><span class="arrow" aria-hidden="true"></span></a>
+        <a class="action-link" href="/desktop-panel-action/retry_connection"><span>Retry connection</span><span class="arrow" aria-hidden="true"></span></a>
+        <a class="action-link" href="/desktop-panel-action/downloads"><span>Downloads</span><span class="arrow" aria-hidden="true"></span></a>
+        <a class="action-link" href="/desktop-panel-action/about"><span>About</span><span class="arrow" aria-hidden="true"></span></a>
+        <a class="action-link" href="/desktop-panel-action/settings"><span>Settings</span><span class="arrow" aria-hidden="true"></span></a>
+      </div>
+    </section>
+    <section id="section-diagnostics" hidden aria-labelledby="title-diagnostics">
+      <div class="section-header"><h2 id="title-diagnostics">Connection diagnostics</h2><p class="hint">Public connection metadata only. No session details or credentials.</p></div>
+      <div class="state-panel state-panel--local-status"><h3>Connection status</h3><pre id="diagnostics-summary" role="status" aria-live="polite">Loading local state…</pre></div>
+      <h3 class="group-title">Connection tools</h3>
+      <div class="group"><a class="action-link" href="/desktop-panel-action/retry_connection"><span>Retry foreground connection</span><span class="arrow" aria-hidden="true"></span></a></div>
+    </section>
+  </main>
+</div>
+</body>
+</html>

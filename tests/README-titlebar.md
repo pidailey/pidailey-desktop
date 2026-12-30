@@ -18,3 +18,7 @@ Record exact app commit/build, Windows build, monitor DPI, WebView2 version and 
 - Native fallback must remain usable but does not count as a pass for custom geometry on supported Windows. If any check cannot run, report it as pending/unverified.
 
 Windows references: [DWM custom frame](https://learn.microsoft.com/windows/win32/dwm/customframe), [Snap layouts](https://learn.microsoft.com/windows/apps/desktop/modernize/ui/apply-snap-layout-menu), [DWM caption button bounds](https://learn.microsoft.com/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute).
+
+## Windows corner treatment
+
+See [Windows corner policy and device QA](README-windows-corners.md) for the native Windows 11 hint and guarded Windows 10 restored-window fallback.
