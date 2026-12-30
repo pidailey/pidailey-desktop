@@ -1,7 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod main_window;
+mod window_state;
+mod startup_idle;
 mod native_icons;
+mod downloads;
+mod desk_actions;
+mod desktop_actions;
+mod deep_link;
+mod desktop_autostart;
+mod desktop_controls;
+mod desktop_panel;
+mod desktop_preferences;
+mod sdk_manager;
+mod notification_vault;
 mod terminal;
 #[cfg(any(target_os = "windows", test))]
 mod titlebar_layout;
@@ -207,9 +219,9 @@ struct ShellState {
 }
 
 impl ShellState {
-    fn new() -> Self {
+    fn new(initial_service: Service) -> Self {
         Self {
-            selected: Arc::new(Mutex::new(Service::Workflow)),
+            selected: Arc::new(Mutex::new(initial_service)),
             last_browser_open: Arc::new(Mutex::new(None)),
             active: Arc::new(AtomicBool::new(false)),
         }
@@ -256,13 +268,41 @@ fn retire_startup(window: &MainWindow) {
     }
 }
 
-fn show_window(window: &MainWindow) {
-    if window.show().is_ok() { retire_startup(window); }
+fn show_window(window: &MainWindow) -> bool { show_window_for(window, None) }
+
+// True means this native action owns the first idle activation; callers must
+// not issue a second navigation/reload in the same action.
+fn show_window_for(window: &MainWindow, service: Option<Service>) -> bool {
+    let was_idle = startup_idle::is_idle(window);
+    let shown = window.show().is_ok();
     let _ = window.unminimize();
+    if shown {
+        if was_idle { startup_idle::activate(window, service); }
+        window_state::apply_pending(window);
+        retire_startup(window);
+    }
     let _ = window.set_focus();
+    was_idle
+}
+
+// Fixed native navigation only; a current service's working document is kept.
+fn open_fixed_service(app: &tauri::AppHandle, service: Service) {
+    if let Some(tracker) = app.try_state::<Arc<Mutex<downloads::Downloads>>>() {
+        if let Ok(mut tracker) = tracker.lock() { tracker.cancel_approval(); }
+    }
+    desktop_panel::close(app);
+    let Some(window) = MainWindow::get(app) else { return };
+    if !show_window_for(&window, Some(service))
+        && window.url().ok().and_then(|url| Service::from_url(&url)) != Some(service) {
+        let _ = window.navigate(service.url());
+    }
+}
+fn show_existing_main(app: &tauri::AppHandle) {
+    if let Some(window) = MainWindow::get(app) { show_window(&window); }
 }
 
 fn hide_window(window: &MainWindow, can_hide_to_tray: bool) {
+    window_state::checkpoint(window, false);
     if let Some(state) = window.try_state::<Arc<startup::Startup>>() {
         if state.pending() {
             // Explicit hide during startup must not be undone by a late page
@@ -287,8 +327,12 @@ fn reveal_startup(app: &tauri::AppHandle) {
                 // Don't steal focus from another application while loading.
                 let owns_focus = app.get_webview_window("startup")
                     .is_some_and(|splash| splash.is_focused().unwrap_or(false));
-                if main.show().is_ok() { retire_startup(&main); }
+                let shown = main.show().is_ok();
                 let _ = main.unminimize();
+                if shown {
+                    if owns_focus { window_state::apply_pending(&main); }
+                    retire_startup(&main);
+                }
                 if owns_focus { let _ = main.set_focus(); }
             }
         }
@@ -321,6 +365,16 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
     let terminal = IconMenuItemBuilder::with_id("tray_terminal", "Open Pidailey SDK terminal").icon(terminal_menu_icon()).build(app)?;
     #[cfg(target_os = "macos")]
     let _ = terminal.set_icon_templated(Some(terminal_menu_icon()));
+    let tools = SubmenuBuilder::new(app, "Desktop tools")
+        .item(&MenuItemBuilder::with_id("tray_desktop_settings", "Settings").build(app)?)
+        .item(&MenuItemBuilder::with_id("tray_desktop_sdk", "Python SDK").build(app)?)
+        .item(&MenuItemBuilder::with_id("tray_desktop_notifications", "Notification center").build(app)?)
+        .item(&MenuItemBuilder::with_id("tray_desktop_downloads", "Downloads").build(app)?)
+        .item(&MenuItemBuilder::with_id("tray_allow_download", "Allow next website download (90 sec)").build(app)?)
+        .item(&MenuItemBuilder::with_id("tray_connection_diagnostics", "Connection diagnostics").build(app)?)
+        .item(&MenuItemBuilder::with_id("tray_desktop_palette", "Command palette").build(app)?)
+        .item(&MenuItemBuilder::with_id("tray_desktop_about", "About Pidailey").build(app)?)
+        .build()?;
     let quit = MenuItemBuilder::with_id("tray_quit", "Quit Pidailey").build(app)?;
     let menu = MenuBuilder::new(app)
         .item(&status)
@@ -337,6 +391,7 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
         .item(&notification_toggle)
         .item(&notification_pair)
         .item(&terminal)
+        .item(&tools)
         .separator()
         .item(&quit)
         .build()?;
@@ -365,9 +420,41 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
 }
 
 fn main() {
+    let cold_deep = deep_link::argv(&std::env::args_os().collect::<Vec<_>>());
+    let deep_inbox = deep_link::Inbox::default();
+    let plugin_inbox = deep_inbox.clone();
+    let setup_inbox = deep_inbox.clone();
+    let _run_inbox = deep_inbox.clone();
     let app = tauri::Builder::default()
-        .setup(|app| {
-            let state = ShellState::new();
+        .plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
+            if let Some(service) = deep_link::argv(&args) {
+                let q = plugin_inbox.clone();
+                let handle = app.clone();
+                let dispatch = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    if let Some(service) = q.offer(service) { open_fixed_service(&dispatch, service); }
+                });
+            } else if args.len() == 1 {
+                let handle = app.clone();
+                let dispatch = handle.clone();
+                let _ = handle.run_on_main_thread(move || show_existing_main(&dispatch));
+            }
+            // Duplicate autostart and malformed/extra arguments do nothing.
+        }))
+        .setup(move |app| {
+            let window_state = window_state::Store::open(app.path().app_config_dir().ok());
+            let state = ShellState::new(cold_deep.unwrap_or_else(|| window_state.service()));
+            let downloads = Arc::new(Mutex::new(downloads::Downloads::default()));
+            app.manage(downloads.clone());
+            let prefs = desktop_preferences::Preferences::load(app.path().app_config_dir().ok());
+            let sdk = sdk_manager::SdkManager::default();
+            let controls_slot = Arc::new(Mutex::new(None::<desktop_controls::DesktopControls>));
+            let canonical_finished = Arc::new(AtomicBool::new(false));
+            let offline_prompted = Arc::new(AtomicBool::new(false));
+            app.manage(window_state.clone());
+            let launch_gate = startup_idle::Gate::new(desktop_autostart::is_autostart_launch());
+            let auto_launch = launch_gate.is_idle();
+            app.manage(launch_gate.clone());
             let current_status = Arc::new(Mutex::new(INITIAL_STATUS));
             let pending_load = Arc::new(Mutex::new(None::<Service>));
             let monitor_slot: MonitorSlot = Arc::new(Mutex::new(None));
@@ -396,6 +483,16 @@ fn main() {
                 .accelerator("CmdOrCtrl+Shift+T").build(app)?;
             #[cfg(target_os = "macos")]
             let _ = terminal.set_icon_templated(Some(terminal_menu_icon()));
+            let tools = SubmenuBuilder::new(app, "Desktop tools")
+                .item(&MenuItemBuilder::with_id("desktop_settings", "Settings").build(app)?)
+                .item(&MenuItemBuilder::with_id("desktop_sdk", "Python SDK").build(app)?)
+                .item(&MenuItemBuilder::with_id("desktop_notifications", "Notification center").build(app)?)
+                .item(&MenuItemBuilder::with_id("desktop_downloads", "Downloads").accelerator("CmdOrCtrl+J").build(app)?)
+                .item(&MenuItemBuilder::with_id("allow_download", "Allow next website download (90 sec)").accelerator("CmdOrCtrl+Shift+D").build(app)?)
+                .item(&MenuItemBuilder::with_id("connection_diagnostics", "Connection diagnostics").build(app)?)
+                .item(&MenuItemBuilder::with_id("desktop_palette", "Command palette").accelerator("CmdOrCtrl+Shift+P").build(app)?)
+                .item(&MenuItemBuilder::with_id("desktop_about", "About Pidailey").build(app)?)
+                .build()?;
             let workspace_menu = SubmenuBuilder::new(app, "Pidailey")
                 .item(&status)
                 .separator()
@@ -404,6 +501,7 @@ fn main() {
                 .item(&refresh).item(&browser)
                 .separator()
                 .item(&notification_status).item(&notification_toggle).item(&notification_pair).item(&terminal)
+                .item(&tools)
                 .separator()
                 .item(&hide).item(&quit)
                 .build()?;
@@ -419,7 +517,7 @@ fn main() {
             // webview loads concurrently behind it, not after a fake delay.
             let startup = Arc::new(startup::Startup::new());
             app.manage(startup.clone());
-            let splash = WebviewWindowBuilder::new(app, "startup", WebviewUrl::App("splash.html".into()))
+            let splash = if auto_launch { None } else { WebviewWindowBuilder::new(app, "startup", WebviewUrl::App("splash.html".into()))
                 .title("Pidailey")
                 .inner_size(340.0, 250.0)
                 .center()
@@ -432,7 +530,7 @@ fn main() {
                 .devtools(false)
                 .on_navigation(startup_url)
                 .on_new_window(|_, _| NewWindowResponse::Deny)
-                .build().ok();
+                .build().ok() };
             if let Some(splash) = &splash {
                 #[cfg(not(target_os = "macos"))]
                 let _ = splash.hide_menu();
@@ -448,11 +546,20 @@ fn main() {
             } else { startup.finish(); }
 
             let navigation_state = state.clone();
+            let navigation_downloads = downloads.clone();
+            let download_tracker = downloads.clone();
+            let download_shell = state.clone();
+            let download_controls = controls_slot.clone();
+            let load_canonical_finished = canonical_finished.clone();
             let popup_state = state.clone();
             let title_status = current_status.clone();
             let load_pending = pending_load.clone();
+            let load_window_state = window_state.clone();
             let load_monitor = monitor_slot.clone();
             let navigation_monitor = monitor_slot.clone();
+            let initial_url = launch_gate.initial_url(state.selected());
+            let navigation_idle = launch_gate.clone();
+            let popup_idle = launch_gate.clone();
             #[cfg(target_os = "windows")]
             let host = tauri::Window::builder(app, "main")
                 .title(title(INITIAL_STATUS))
@@ -469,15 +576,15 @@ fn main() {
                 windows_chrome::install(&host, &native_menu)
             };
             #[cfg(target_os = "windows")]
-            let builder = tauri::webview::WebviewBuilder::new("main", WebviewUrl::External(Service::Workflow.url()))
+            let builder = tauri::webview::WebviewBuilder::new("main", initial_url)
                 .focused(false)
                 .background_color(tauri::webview::Color(0, 0, 0, 255));
             #[cfg(not(target_os = "windows"))]
-            let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::External(Service::Workflow.url()))
+            let builder = WebviewWindowBuilder::new(app, "main", initial_url)
                 .title(title(INITIAL_STATUS))
                 .inner_size(1280.0, 800.0)
-                .visible(splash.is_none())
-                .focused(splash.is_none())
+                .visible(splash.is_none() && !auto_launch)
+                .focused(splash.is_none() && !auto_launch)
                 .background_color(tauri::webview::Color(0, 0, 0, 255))
                 .min_inner_size(620.0, 430.0)
                 .theme(Some(Theme::Dark));
@@ -487,8 +594,10 @@ fn main() {
                 // native file APIs, plugins or JS bridge commands are registered.
                 .disable_drag_drop_handler()
                 .on_navigation(move |url| {
+                    if navigation_idle.is_idle() { return navigation_idle.permits_idle(url); }
                     if let Some(service) = Service::from_url(url) {
                         if navigation_state.selected() != service {
+                            if let Ok(mut tracker) = navigation_downloads.lock() { tracker.cancel_approval(); }
                             navigation_state.select(service);
                             if let Some(ui) = navigation_ui.lock().ok().and_then(|value| value.clone()) {
                                 ui.origin_changed();
@@ -501,14 +610,38 @@ fn main() {
                         false
                     }
                 })
+                .on_download(move |view, event| {
+                    if view.label() != "main" { return false; }
+                    let service = view.url().ok().and_then(|url| Service::from_url(&url));
+                    let native = view.window();
+                    let foreground = download_shell.active.load(Ordering::Acquire)
+                        && native.is_visible().unwrap_or(false) && native.is_focused().unwrap_or(false)
+                        && !native.is_minimized().unwrap_or(true);
+                    let finished = matches!(&event, tauri::webview::DownloadEvent::Finished { .. });
+                    let allowed = download_tracker.lock().map(|mut d| d.handle(event, service, foreground)).unwrap_or(false);
+                    if finished {
+                        let handle = view.app_handle().clone();
+                        let slot = download_controls.clone();
+                        let dispatch = handle.clone();
+                        let _ = tauri::async_runtime::spawn(async move {
+                            let _ = handle.run_on_main_thread(move || {
+                                let controls = slot.lock().ok().and_then(|v| v.clone());
+                                if let Some(controls) = controls { controls.refresh_open(&dispatch); }
+                            });
+                        });
+                    }
+                    allowed
+                })
                 .on_new_window(move |url, _| {
-                    popup_state.open_external(&url, true);
+                    if !popup_idle.is_idle() { popup_state.open_external(&url, true); }
                     NewWindowResponse::Deny
                 })
                 .on_page_load(move |window, payload| {
                     wake(&load_monitor);
                     if payload.event() != PageLoadEvent::Finished { return }
                     let Some(service) = Service::from_url(payload.url()) else { return };
+                    load_canonical_finished.store(true, Ordering::Release);
+                    load_window_state.note_service(service);
                     request_startup(window.app_handle());
                     let Ok(mut pending) = load_pending.lock() else { return };
                     if *pending != Some(service) { return }
@@ -531,12 +664,12 @@ fn main() {
                 let view = host.add_child(builder,
                     tauri::PhysicalPosition::new(0i32, top as i32),
                     tauri::PhysicalSize::new(size.width.max(1), size.height.saturating_sub(top).max(1)))?;
-                let window = MainWindow::new(host, view);
-                if splash.is_none() { let _ = window.show(); window.layout(); let _ = window.set_focus(); }
-                window
+                MainWindow::new(host, view)
             };
             #[cfg(not(target_os = "windows"))]
             let window = MainWindow::new(builder.build()?);
+            window_state.restore(&window);
+            if splash.is_none() && !auto_launch { show_window(&window); }
 
             // Some Linux desktop environments lack a visible status notifier
             // host even if AppIndicator construction succeeds. Never make the
@@ -545,6 +678,9 @@ fn main() {
             let tray = build_tray(app, monitor_slot.clone()).ok();
             let can_hide_to_tray = tray.is_some() && !cfg!(target_os = "linux");
             if can_hide_to_tray { let _ = hide.set_text("Hide to tray"); }
+            // A hidden launch is useful only with a recoverable tray. Linux
+            // or native tray failure falls back to the normal visible root.
+            if auto_launch && !can_hide_to_tray { show_window(&window); }
             let notification_ui = NotificationUi {
                 status: notification_status,
                 toggle: notification_toggle,
@@ -554,14 +690,35 @@ fn main() {
             let notice_publish_slot = notice_slot.clone();
             let notice_publish_ui = notification_ui.clone();
             let notice_handle = app.handle().clone();
-            let notice_monitor = notifications::Monitor::start(move |epoch, display| {
+            let notice_controls = controls_slot.clone();
+            let action_slot = notice_slot.clone();
+            let action_handle = app.handle().clone();
+            let gate_path = app.path().app_config_dir().ok().map(|p| p.join("desktop-notification-resume.v1"));
+            let notice_monitor = notifications::Monitor::start_with_actions(gate_path, move |epoch, display| {
                 let slot = notice_publish_slot.clone();
                 let ui = notice_publish_ui.clone();
-                let _ = notice_handle.run_on_main_thread(move || {
-                    if let Some(monitor) = slot.lock().ok().and_then(|value| value.clone()) {
+                let controls = notice_controls.clone();
+                let handle = notice_handle.clone();
+                let dispatch = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    let monitor = slot.lock().ok().and_then(|value| value.clone());
+                    if let Some(monitor) = monitor {
                         if monitor.epoch_is(epoch) {
                             ui.apply(display, monitor.enabled());
+                            let controls = controls.lock().ok().and_then(|v| v.clone());
+                            if let Some(controls) = controls { controls.refresh_open(&dispatch); }
                         }
+                    }
+                });
+            }, move |epoch, expires_at| {
+                let slot = action_slot.clone();
+                let handle = action_handle.clone();
+                let dispatch = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    let current = slot.lock().ok().and_then(|v| v.clone());
+                    if current.is_some_and(|m| m.action_is_current(epoch, expires_at)) {
+                        desktop_panel::close(&dispatch);
+                        open_fixed_service(&dispatch, Service::Workflow);
                     }
                 });
             });
@@ -578,23 +735,58 @@ fn main() {
             let monitor_ui = ui.clone();
             let monitor_state = state.clone();
             let monitor_window = window.clone();
+            let offline_controls = controls_slot.clone();
+            let offline_loaded = canonical_finished.clone();
+            let offline_once = offline_prompted.clone();
+            let offline_startup = startup.clone();
             let monitor = updates::start(window.clone(), move |status| {
                 if monitor_window.url().ok().and_then(|url| Service::from_url(&url)) == Some(monitor_state.selected()) {
                     monitor_ui.publish(status);
+                    // If the initial launch never finished a canonical document,
+                    // show a single local diagnostic panel after actual failure.
+                    // A later disconnection never replaces or reloads a page.
+                    if status.reachability == Reachability::Unreachable && !offline_loaded.load(Ordering::Acquire)
+                        && !offline_startup.pending() {
+                        let window = monitor_window.clone();
+                        let controls = offline_controls.clone();
+                        let loaded = offline_loaded.clone();
+                        let once = offline_once.clone();
+                        let handle = window.app_handle().clone();
+                        let dispatch = handle.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            if loaded.load(Ordering::Acquire) || !is_foreground(&window) || desktop_panel::is_open(&dispatch) { return; }
+                            let controls = controls.lock().ok().and_then(|v| v.clone());
+                            if let Some(controls) = controls {
+                                if once.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok() {
+                                    controls.show_panel(&dispatch, desktop_panel::Section::Diagnostics);
+                                }
+                            }
+                        });
+                    }
                 }
             });
+            monitor.set_resource_saving(prefs.resource_saving());
             if let Ok(mut slot) = monitor_slot.lock() { *slot = Some(monitor); }
+            let controls = desktop_controls::DesktopControls {
+                prefs, sdk, notices: notice_monitor.clone(), notice_ui: notification_ui.clone(),
+                downloads: downloads.clone(), monitor: monitor_slot.clone(), window_state: state.clone(),
+                indicator: ui.clone(), pending_load: pending_load.clone(),
+            };
+            if let Ok(mut slot) = controls_slot.lock() { *slot = Some(controls.clone()); }
             let quitting = Arc::new(AtomicBool::new(false));
             let close_quitting = quitting.clone();
             let event_window = window.clone();
             let event_ui = ui.clone();
             let event_state = state.clone();
             let event_monitor = monitor_slot.clone();
+            let event_downloads = downloads.clone();
             window.on_window_event(move |event| {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {
+                        window_state::checkpoint(&event_window, !can_hide_to_tray || close_quitting.load(Ordering::Acquire));
                         if can_hide_to_tray && !close_quitting.load(Ordering::Acquire) {
                             api.prevent_close();
+                            if let Ok(mut d) = event_downloads.lock() { d.cancel_approval(); }
                             event_state.active.store(false, Ordering::Release);
                             event_ui.pause();
                             hide_window(&event_window, true);
@@ -602,12 +794,19 @@ fn main() {
                         }
                     }
                     WindowEvent::Focused(false) => {
+                        window_state::checkpoint(&event_window, false);
                         event_state.active.store(false, Ordering::Release);
                         event_ui.pause();
                         wake(&event_monitor);
                     }
+                    WindowEvent::Moved(_) => {
+                        window_state::observe(&event_window);
+                    }
                     WindowEvent::Focused(true) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                         event_window.layout();
+                        if !(matches!(event, WindowEvent::Focused(true)) && window_state::apply_pending(&event_window)) {
+                            window_state::observe(&event_window);
+                        }
                         event_state.active.store(is_foreground(&event_window), Ordering::Release);
                         event_ui.visibility_changed();
                         wake(&event_monitor);
@@ -617,6 +816,7 @@ fn main() {
             });
 
             window.layout();
+            window_state::observe(&window);
             state.active.store(is_foreground(&window), Ordering::Release);
 
             // The native menu and tray menu use unique IDs and a single handler.
@@ -625,11 +825,15 @@ fn main() {
             app.on_menu_event(move |handle, event| {
                 let Some(window) = MainWindow::get(handle) else { return };
                 let id = event.id().as_ref();
+                desktop_panel::invalidate_pending(handle);
+                if controls.handle_menu(handle, id) { return; }
                 match id {
                     "workflow" | "console" | "tray_workflow" | "tray_console" => {
-                        show_window(&window);
+                        if let Ok(mut d) = downloads.lock() { d.cancel_approval(); }
+                        desktop_panel::close(handle);
                         let service = if matches!(id, "workflow" | "tray_workflow") { Service::Workflow } else { Service::Console };
-                        if window.url().ok().and_then(|url| Service::from_url(&url)) != Some(service) {
+                        let was_idle = show_window_for(&window, Some(service));
+                        if !was_idle && window.url().ok().and_then(|url| Service::from_url(&url)) != Some(service) {
                             ui.origin_changed();
                             if let Ok(mut pending) = pending_load.lock() { *pending = Some(service); }
                             if window.navigate(service.url()).is_err() {
@@ -639,7 +843,9 @@ fn main() {
                         wake(&monitor_slot);
                     }
                     "refresh" | "tray_refresh" => {
-                        show_window(&window);
+                        if let Ok(mut d) = downloads.lock() { d.cancel_approval(); }
+                        desktop_panel::close(handle);
+                        if show_window(&window) { wake(&monitor_slot); return; }
                         if let Some(service) = window.url().ok().and_then(|url| Service::from_url(&url)) {
                             if let Ok(mut pending) = pending_load.lock() { *pending = Some(service); }
                             if window.reload().is_err() {
@@ -652,7 +858,7 @@ fn main() {
                             #[cfg(target_os = "windows")]
                             windows_chrome::show_terminal_error(&window);
                             #[cfg(not(target_os = "windows"))]
-                            eprintln!("Pidailey SDK terminal could not open. Check that the SDK is installed.");
+                            controls.show_panel(handle, desktop_panel::Section::Sdk);
                         }
                     }
                     "notification_toggle" | "tray_notification_toggle" => {
@@ -660,10 +866,12 @@ fn main() {
                         notification_ui.apply(display, notice_monitor.enabled());
                     }
                     "notification_pair" | "tray_notification_pair" => {
+                        if let Ok(mut d) = downloads.lock() { d.cancel_approval(); }
+                        desktop_panel::close(handle);
                         // The human enters only the short pairing code on the
                         // existing authenticated Workflow site. No secrets or
                         // browser sessions are passed to native code.
-                        show_window(&window);
+                        if show_window_for(&window, Some(Service::Workflow)) { wake(&monitor_slot); return; }
                         let pairing = Url::parse("https://workflow.pidailey.workers.dev/")
                             .expect("fixed pairing settings URL");
                         if window.url().ok().as_ref() != Some(&pairing) {
@@ -677,17 +885,21 @@ fn main() {
                         browser_open(&state.selected().url());
                     }
                     "tray_show" => {
+                        desktop_panel::close(handle);
                         show_window(&window);
                         ui.visibility_changed();
                         wake(&monitor_slot);
                     }
                     "hide" | "tray_hide" => {
+                        if let Ok(mut d) = downloads.lock() { d.cancel_approval(); }
                         state.active.store(false, Ordering::Release);
                         ui.pause();
                         hide_window(&window, can_hide_to_tray);
                         wake(&monitor_slot);
                     }
                     "quit_app" | "tray_quit" => {
+                        if let Ok(mut d) = downloads.lock() { d.cancel_approval(); }
+                        window_state::checkpoint(&window, true);
                         quitting.store(true, Ordering::Release);
                         notice_monitor.stop();
                         handle.exit(0);
@@ -710,11 +922,23 @@ fn main() {
                     request_startup(app.handle());
                 }
             }
+            if let Some(service) = setup_inbox.ready() {
+                open_fixed_service(app.handle(), service);
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("Pidailey Desktop could not start");
-    app.run(|_handle, _event| {
+    app.run(move |_handle, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = &_event {
+            if let Some(service) = deep_link::opened(urls) {
+                if let Some(service) = _run_inbox.offer(service) { open_fixed_service(_handle, service); }
+            }
+        }
+        if matches!(&_event, tauri::RunEvent::Exit) {
+            if let Some(store) = _handle.try_state::<window_state::Store>() { store.finish(); }
+        }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { has_visible_windows: false, .. } = _event {
             if let Some(window) = MainWindow::get(_handle) { show_window(&window); }

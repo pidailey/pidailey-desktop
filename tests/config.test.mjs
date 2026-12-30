@@ -30,16 +30,22 @@ test('the packaged desktop window exposes no privileged remote capability', () =
   // alone is insufficient if one of those files is subsequently introduced.
   assert.equal(filesUnder(join(root, 'src-tauri/capabilities')).length, 0);
   assert.equal(config.app.security.assetProtocol?.enable ?? false, false);
-  assert.deepEqual(config.plugins ?? {}, {});
+  // Installer registration only. The runtime never loads the deep-link plugin.
+  assert.deepEqual(config.plugins, {'deep-link': { desktop: { schemes: ['pidailey'] } }});
   assert.equal(config.app.security.dangerousDisableAssetCspModification ?? false, false);
 
   const sources = filesUnder(join(root, 'src-tauri/src'))
     .filter(path => path.endsWith('.rs'))
     .map(path => readFileSync(path, 'utf8'))
     .join('\n');
-  assert.doesNotMatch(sources, /\.(?:invoke_handler|initialization_script|plugin)\s*\(/);
+  assert.doesNotMatch(sources, /\.(?:invoke_handler|initialization_script)\s*\(/);
+  const main = read('src-tauri/src/main.rs');
+  assert.equal((sources.match(/\.plugin\s*\(/g) ?? []).length, 1);
+  assert.match(main, /\.plugin\(\s*tauri_plugin_single_instance::init\s*\(/);
+  assert.doesNotMatch(sources, /tauri_plugin_deep_link|DeepLinkExt|deep-link:\/\/|\.emit\s*\(\s*["'](?:single-instance|deep-link)/);
   assert.doesNotMatch(sources, /#\[tauri::command\]/);
-  assert.doesNotMatch(manifest, /^tauri-plugin-[\w-]+\s*=/mu);
+  assert.deepEqual([...manifest.matchAll(/^\s*(tauri-plugin-[\w-]+)\s*=/gm)].map(m => m[1]), ['tauri-plugin-single-instance']);
+  assert.match(manifest, /^tauri-plugin-single-instance\s*=\s*\{\s*version\s*=\s*"=2\.5\.5",\s*default-features\s*=\s*false\s*\}$/m);
 });
 
 test('the native window opens the original fixed live origins and denies popups', () => {
@@ -56,7 +62,9 @@ test('the native window opens the original fixed live origins and denies popups'
   assert.match(policy, /match\s+url\.host_str\(\)\?/);
   assert.match(policy, /url\.scheme\(\)\s*==\s*"https"/);
   assert.match(policy, /url\.port_or_known_default\(\)\s*==\s*Some\(443\)/);
-  assert.match(main, /WebviewUrl::External\(/);
+  const idle = read('src-tauri/src/startup_idle.rs');
+  assert.match(main, /launch_gate\.initial_url\(state\.selected\(\)\)/);
+  assert.match(idle, /WebviewUrl::External\(service\.url\(\)\)/);
   assert.match(main, /\.on_navigation\(/);
   assert.match(main, /\.on_new_window\(/);
   assert.match(main, /NewWindowResponse::Deny/);
@@ -107,11 +115,16 @@ test('deployment checks use bounded, credential-free foreground transport', () =
   assert.match(updater, /Reachability::Connected/);
   assert.match(updater, /Reachability::Unreachable/);
   assert.match(updater, /Reachability::Paused/);
-  assert.match(updater, /record_health\(result\.reachability,\s*still_active\)/);
+  assert.match(updater, /record_probe\(&result,\s*Instant::now\(\),\s*still_active,\s*epoch\)/);
+  assert.match(updater, /record_health\(result\.reachability,\s*active\)/);
   assert.match(updater, /Condvar/);
   assert.match(updater, /RESUME_MIN_INTERVAL/);
   assert.match(updater, /signal\.wait\(wake_generation/);
-  assert.match(updater, /IDLE_EVENT_RECHECK: Duration = Duration::from_secs\(20\)/);
+  const idleInterval = Number(updater.match(/IDLE_EVENT_RECHECK:\s*Duration\s*=\s*Duration::from_secs\((\d+)\)/)?.[1]);
+  assert.ok(idleInterval >= 20 && idleInterval <= 60);
+  assert.match(updater, /MAX_BACKOFF_SECS:\s*u64\s*=\s*300/);
+  assert.match(updater, /fn set_resource_saving\(/);
+  assert.match(updater, /fn diagnostics_text\(/);
   assert.match(updater, /signal\.wait\(wake_generation, IDLE_EVENT_RECHECK\)/);
   assert.match(updater, /\.take\(ROOT_LIMIT\s*\+\s*1\)/);
   assert.match(updater, /window\.is_visible\(\)/);
@@ -201,7 +214,11 @@ test('native notifications remain opt-in, scoped and independent of remote IPC',
   assert.match(source, /BACKOFF: Duration = Duration::from_secs\(300\)/);
   assert.match(source, /Zeroizing::new\(URL_SAFE_NO_PAD\.encode/);
   assert.match(source, /Sha256::digest\(bearer\.as_bytes\(\)\)/);
-  assert.match(source, /wait_while\(control, \|s\| !s\.enabled && !s\.shutdown\)/);
+  assert.match(source, /wait_while\(s,\s*\|s\|\s*!s\.enabled\s*&&\s*!s\.forget_pending\s*&&\s*!s\.shutdown\)/);
+  assert.match(source, /enabled:\s*false/);
+  assert.match(source, /mode:\s*Mode::Memory/);
+  assert.match(source, /pub fn start_remembered\(/);
+  assert.match(source, /pub fn resume_saved\(/);
   assert.match(source, /\.bearer_auth\(bearer\)/);
   assert.doesNotMatch(source, /std::fs|File::create|cookie_store|println!|eprintln!/);
   assert.match(main, /notification_toggle/);
@@ -227,7 +244,7 @@ test('native launch screen is bundled, animated, local-only and bounded', () => 
   assert.match(main, /WebviewUrl::App\("splash\.html"\.into\(\)\)/);
   assert.match(main, /\.disable_javascript\(\)/);
   assert.match(main, /\.on_navigation\(startup_url\)/);
-  assert.match(main, /\.visible\(splash\.is_none\(\)\)/);
+  assert.match(main, /\.visible\(splash\.is_none\(\)\s*&&\s*!auto_launch\)/);
   assert.match(main, /PageLoadEvent::Finished/);
   assert.match(main, /request_startup\(window\.app_handle\(\)\)/);
   assert.match(main, /splash\.destroy\(\)/);

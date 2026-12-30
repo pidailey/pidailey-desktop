@@ -20,11 +20,21 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(30);
 // Wake notifications from native focus, tray, visibility and navigation events
 // handle normal transitions. This slow fallback covers missed platform events;
 // it never starts a request while the window is inactive.
-const EVENT_RECHECK: Duration = Duration::from_secs(2);
+const EVENT_RECHECK: Duration = Duration::from_secs(10);
 // Explicit native show/focus/resize events wake immediately. Hidden fallback
 // only recovers a missed OS event and does no network work while inactive.
-const IDLE_EVENT_RECHECK: Duration = Duration::from_secs(20);
+const IDLE_EVENT_RECHECK: Duration = Duration::from_secs(60);
 const RESUME_MIN_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_BACKOFF_SECS: u64 = 300;
+
+// Positive bounded jitter reduces synchronized retries; never below the
+// healthy 30s cadence or above the five-minute failure cap.
+fn retry_interval(failures: u32, jitter_seed: u64) -> Duration {
+    if failures == 0 { return CHECK_INTERVAL; }
+    let base = 15u64.saturating_mul(1u64 << failures.min(5)).min(MAX_BACKOFF_SECS);
+    let jitter = jitter_seed % (base / 10 + 1);
+    Duration::from_secs(base.saturating_add(jitter).min(MAX_BACKOFF_SECS))
+}
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const ROOT_LIMIT: u64 = 256 * 1024;
 const REVISION_HEADER: &str = "x-pidailey-ui-revision";
@@ -112,6 +122,12 @@ struct ServiceState {
     fallback_pending: bool,
     last_poll: Option<Instant>,
     epoch: u64,
+    failures: u32,
+    jitter_seed: u64,
+    last_public_result: Option<Reachability>,
+    last_health_success: Option<(Instant, Duration)>,
+    last_revision_success: Option<Instant>,
+    retry_requested: bool,
 }
 
 impl ServiceState {
@@ -165,6 +181,34 @@ impl ServiceState {
         }
     }
 
+    #[cfg(test)]
+    fn interval(&self, resume: bool) -> Duration {
+        self.resource_interval(resume, false)
+    }
+
+    fn resource_interval(&self, resume: bool, resource_saving: bool) -> Duration {
+        if resume || self.retry_requested { RESUME_MIN_INTERVAL }
+        else {
+            let interval = retry_interval(self.failures, self.jitter_seed);
+            if resource_saving { interval.max(Duration::from_secs(60)) } else { interval }
+        }
+    }
+
+    fn record_probe(&mut self, result: &ProbeResult, now: Instant, active: bool, epoch: u64) {
+        if self.epoch != epoch { return; }
+        self.record_health(result.reachability, active);
+        self.last_public_result = Some(result.reachability);
+        if result.reachability == Reachability::Connected {
+            self.failures = 0;
+            if let Some(latency) = result.health_latency {
+                self.last_health_success = Some((now, latency));
+            }
+            if result.revision.is_some() { self.last_revision_success = Some(now); }
+        } else {
+            self.failures = self.failures.saturating_add(1);
+        }
+    }
+
     fn invalidate_health(&mut self) {
         self.health = Reachability::Unknown;
     }
@@ -181,6 +225,7 @@ impl ServiceState {
 #[derive(Default)]
 struct State {
     services: [ServiceState; 2],
+    resource_saving: bool,
 }
 
 impl State {
@@ -206,6 +251,7 @@ fn public_client() -> reqwest::Result<Client> {
 struct ProbeResult {
     reachability: Reachability,
     revision: Option<Revision>,
+    health_latency: Option<Duration>,
 }
 
 fn poll_deployed(
@@ -215,9 +261,11 @@ fn poll_deployed(
     still_foreground: impl FnOnce() -> bool,
 ) -> ProbeResult {
     let origin = service.origin();
+    let started = Instant::now();
     let unreachable = ProbeResult {
         reachability: Reachability::Unreachable,
         revision: None,
+        health_latency: None,
     };
     let Ok(response) = client
         .head(format!("{origin}/healthz"))
@@ -230,6 +278,7 @@ fn poll_deployed(
     if response.status() != StatusCode::OK {
         return unreachable;
     }
+    let health_latency = Some(started.elapsed());
     // Health and revision evidence are independent: HTTP 200 is reachable
     // even if the revision header is malformed, missing, or fallback fails.
     let revision = if let Some(stamp) = response.headers().get(REVISION_HEADER) {
@@ -245,6 +294,7 @@ fn poll_deployed(
     ProbeResult {
         reachability: Reachability::Connected,
         revision,
+        health_latency,
     }
 }
 
@@ -341,6 +391,59 @@ impl Monitor {
         self.signal.notify();
     }
 
+    /// Snapshot of public edge observations only. No network calls, raw path,
+    /// account data or credentials. Age uses monotonic time.
+    pub fn diagnostics_text(&self) -> String {
+        let Some(service) = active_service(&self.window) else {
+            return "Pidailey • Connection\nNo public endpoint selected.".into();
+        };
+        let foreground = is_foreground(&self.window);
+        let Ok(state) = self.state.lock() else {
+            return "Pidailey • Connection\nConnection information unavailable.".into();
+        };
+        let site = state.get(service);
+        let name = match service { Service::Workflow => "Workflow", Service::Console => "Console" };
+        let status = if !foreground {
+            match site.last_public_result {
+                Some(Reachability::Connected) => "Paused · Last check connected",
+                Some(Reachability::Unreachable) => "Paused · Last check offline",
+                _ => "Paused",
+            }
+        } else {
+            match site.health {
+                Reachability::Connected => "Connected",
+                Reachability::Unreachable => "Offline — public server unreachable",
+                Reachability::Paused => "Paused",
+                Reachability::Unknown => "Checking",
+            }
+        };
+        let health = site.last_health_success.map(|(at, latency)|
+            format!("{}s ago · {} ms", at.elapsed().as_secs(), latency.as_millis()))
+            .unwrap_or_else(|| "Not observed".into());
+        let revision = site.last_revision_success.map(|at| format!("{}s ago", at.elapsed().as_secs()))
+            .unwrap_or_else(|| "Not observed".into());
+        format!("Pidailey • {name}\n{status}\n\nLast successful public health check: {health}\nLast successful revision check: {revision}\n\nChecks pause in the background. Retry checks the server without reloading your workspace.")
+    }
+
+    /// Native setting: reduce the healthy foreground cadence; no background
+    /// requests are enabled by either mode.
+    pub fn set_resource_saving(&self, enabled: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            state.resource_saving = enabled;
+        }
+        self.wake();
+    }
+
+    /// Explicit retry, still foreground-only and rate-limited per origin.
+    pub fn retry(&self) {
+        if let Some(service) = active_service(&self.window) {
+            if let Ok(mut state) = self.state.lock() {
+                state.get_mut(service).retry_requested = true;
+            }
+        }
+        self.wake();
+    }
+
     /// Called only after a user requests a reload. The awakened worker clears
     /// the observed revision indicator. No network or navigation occurs here.
     pub fn mark_refreshed(&self) {
@@ -429,14 +532,18 @@ pub fn start(
                 }
 
                 if let Some(service) = active {
-                    let interval = if resume_pending {
-                        RESUME_MIN_INTERVAL
-                    } else {
-                        CHECK_INTERVAL
-                    };
+                    let interval = worker_state.lock().ok()
+                        .map(|state| state.get(service).resource_interval(resume_pending, state.resource_saving))
+                        .unwrap_or(CHECK_INTERVAL);
                     let check = worker_state.lock().ok().and_then(|mut state| {
                         let site = state.get_mut(service);
                         let epoch = site.begin_poll(Instant::now(), interval)?;
+                        // Process-specific mix avoids synchronized fleet retry bursts.
+                        site.jitter_seed = site.jitter_seed.wrapping_add(
+                            (std::process::id() as u64).wrapping_mul(0x9e3779b9)
+                            ^ service.index() as u64 ^ wake_generation
+                        );
+                        site.retry_requested = false;
                         Some((epoch, !site.saw_stamp))
                     });
 
@@ -459,7 +566,7 @@ pub fn start(
                             let site = state.get_mut(service);
                             // An in-flight request may finish after hide; its
                             // revision remains useful but its health is not fresh.
-                            site.record_health(result.reachability, still_active);
+                            site.record_probe(&result, Instant::now(), still_active, epoch);
                             if let Some(revision) = result.revision {
                                 site.finish_poll(epoch, revision);
                             }
@@ -633,6 +740,44 @@ mod tests {
         assert_eq!(state.begin_poll(t + Duration::from_secs(4), RESUME_MIN_INTERVAL), None);
         assert_eq!(state.begin_poll(t + RESUME_MIN_INTERVAL, RESUME_MIN_INTERVAL), Some(0));
         assert_eq!(state.begin_poll(t + Duration::from_secs(10), CHECK_INTERVAL), None);
+    }
+
+    #[test]
+    fn retries_are_bounded_and_recover_to_healthy_cadence() {
+        for seed in [0, 1, u64::MAX, 12345] {
+            assert_eq!(retry_interval(0, seed), CHECK_INTERVAL);
+            let values: Vec<_> = (1..=20).map(|n| retry_interval(n, seed)).collect();
+            assert!(values.windows(2).all(|pair| pair[0] <= pair[1]));
+            assert!(values.iter().all(|d| *d >= CHECK_INTERVAL && *d <= Duration::from_secs(300)));
+        }
+        let mut state = ServiceState::default();
+        let failure = ProbeResult { reachability: Reachability::Unreachable, revision: None, health_latency: None };
+        let ok = ProbeResult { reachability: Reachability::Connected, revision: Some(stamp('a')), health_latency: Some(Duration::from_millis(100)) };
+        state.record_probe(&failure, Instant::now(), true, 0);
+        state.record_probe(&failure, Instant::now(), true, 0);
+        assert!(state.interval(false) >= Duration::from_secs(60));
+        state.record_probe(&ok, Instant::now(), true, 0);
+        assert_eq!(state.interval(false), CHECK_INTERVAL);
+        assert_eq!(state.resource_interval(false, true), Duration::from_secs(60));
+        assert_eq!(state.resource_interval(true, true), RESUME_MIN_INTERVAL);
+        assert!(state.last_health_success.is_some());
+        assert!(state.last_revision_success.is_some());
+    }
+
+    #[test]
+    fn explicit_retry_waits_for_minimum_interval_and_stale_probe_does_not_overwrite() {
+        let mut state = ServiceState::default();
+        let t = Instant::now();
+        state.begin_poll(t, CHECK_INTERVAL).unwrap();
+        state.retry_requested = true;
+        assert_eq!(state.interval(false), RESUME_MIN_INTERVAL);
+        let interval = state.interval(false);
+        assert!(state.begin_poll(t + Duration::from_secs(4), interval).is_none());
+        state.mark_refreshed();
+        let failure = ProbeResult { reachability: Reachability::Unreachable, revision: None, health_latency: None };
+        state.record_probe(&failure, t, true, 0);
+        assert_eq!(state.failures, 0);
+        assert_eq!(state.health, Reachability::Unknown);
     }
 
     #[test]

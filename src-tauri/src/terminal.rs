@@ -18,6 +18,7 @@ fn executable(path: &Path) -> bool {
     #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; metadata.permissions().mode() & 0o111 != 0 }
     #[cfg(not(unix))] { true }
 }
+pub fn installed_sdk_path() -> Option<PathBuf> { find_program(SDK) }
 fn find_program(names: &[&str]) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     resolve_program(names, env::split_paths(&path), executable)

@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn avoids_external_native_schemes_credentials_nonstandard_ports_and_preview_popups() {
-        for url in ["file:///etc/passwd", "mailto:a@example.org", "intent://launch", "javascript:alert(1)", "https://user:synthetic@example.org/", "https://example.org:8443/", "http://example.org/"] {
+        for url in ["file:///etc/passwd", "mailto:a@example.org", "intent://launch", "pidailey://workflow", "pidailey://console", "javascript:alert(1)", "https://user:synthetic@example.org/", "https://example.org:8443/", "http://example.org/"] {
             assert_eq!(external_destination(&parse(url), Service::Console, true), None);
         }
         let preview = parse("https://drive.google.com/file/d/example/preview");

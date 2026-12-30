@@ -1,0 +1,32 @@
+name: Native signed-update verifier (optional)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  strict-metadata-and-signature-fixtures:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Verify metadata and ephemeral Ed25519 signatures
+        run: python3 -m unittest discover -s tests -p test_native_update.py
+
+  reject-untrusted-windows-file:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Verify that unsigned input fails closed
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'unsigned-native-verifier-fixture.exe'
+          Set-Content -LiteralPath $fixture -Value 'non-executable unsigned synthetic fixture'
+          try {
+            & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File scripts/verify-update-authenticode.ps1 -Artifact $fixture -ExpectedCertificateSha256 ('0' * 64)
+            if ($LASTEXITCODE -ne 1) { throw "Unsigned fixture must return rejection, got $LASTEXITCODE" }
+          } finally { Remove-Item -LiteralPath $fixture -Force }
+          exit 0

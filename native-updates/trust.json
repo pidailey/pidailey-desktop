@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "enabled": false,
+  "manifest_public_key_sha256": null,
+  "authenticode_certificate_sha256": null
+}
