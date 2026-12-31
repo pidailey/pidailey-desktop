@@ -16,6 +16,7 @@
   },
   "bundle": {
     "active": true,
+    "resources": ["local-workflow-static/"],
     "targets": "all",
     "publisher": "Subhajit Maji",
     "copyright": "Copyright Subhajit Maji",

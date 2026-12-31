@@ -232,7 +232,7 @@ test('native launch screen is bundled, animated, local-only and bounded', () => 
   const state = read('src-tauri/src/startup.rs');
   const splash = read('frontend/splash.html');
   const css = read('frontend/splash.css');
-  assert.match(splash, /src="icon\.png"/);
+  assert.match(splash, /src="brand-mark\.png"/);
   assert.match(splash, /href="splash\.css"/);
   assert.match(splash, /role="progressbar"/);
   assert.doesNotMatch(splash, /<script|<iframe|<form|aria-valuenow|https?:\/\//i);

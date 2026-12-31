@@ -17,6 +17,10 @@ use tauri::Url;
 use crate::main_window::MainWindow;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+// Legacy servers without a revision header may need one public HTML sample.
+// Keep this separate from health; a successful HEAD never waits for the GET.
+// Explicit server Retry remains health-only and never bypasses this limit.
+const LEGACY_ROOT_INTERVAL: Duration = Duration::from_secs(60);
 // Wake notifications from native focus, tray, visibility and navigation events
 // handle normal transitions. This slow fallback covers missed platform events;
 // it never starts a request while the window is inactive.
@@ -121,6 +125,7 @@ struct ServiceState {
     // Preserve a real pending fallback update when a release adds the header.
     fallback_pending: bool,
     last_poll: Option<Instant>,
+    last_root_poll: Option<Instant>,
     epoch: u64,
     failures: u32,
     jitter_seed: u64,
@@ -173,6 +178,22 @@ impl ServiceState {
         }
         self.last_poll = Some(now);
         Some(self.epoch)
+    }
+
+    fn begin_root_poll(&mut self, now: Instant, epoch: u64) -> bool {
+        if self.epoch != epoch || self.saw_stamp ||
+            self.last_root_poll.is_some_and(|last| now.saturating_duration_since(last) < LEGACY_ROOT_INTERVAL) {
+            return false;
+        }
+        self.last_root_poll = Some(now);
+        true
+    }
+
+    fn finish_root_poll(&mut self, epoch: u64, revision: Revision, now: Instant) {
+        if self.epoch == epoch && !self.saw_stamp && matches!(&revision, Revision::Root(_)) {
+            self.observe(revision);
+            self.last_revision_success = Some(now);
+        }
     }
 
     fn finish_poll(&mut self, epoch: u64, revision: Revision) {
@@ -259,7 +280,8 @@ fn poll_deployed(
     service: Service,
     allow_fallback: bool,
     still_foreground: impl FnOnce() -> bool,
-) -> ProbeResult {
+    on_health: impl FnOnce(ProbeResult),
+) -> Option<Revision> {
     let origin = service.origin();
     let started = Instant::now();
     let unreachable = ProbeResult {
@@ -272,29 +294,33 @@ fn poll_deployed(
         .header(header::CACHE_CONTROL, "no-cache, no-store")
         .send()
     else {
-        return unreachable;
+        on_health(unreachable);
+        return None;
     };
 
     if response.status() != StatusCode::OK {
-        return unreachable;
+        on_health(unreachable);
+        return None;
     }
     let health_latency = Some(started.elapsed());
     // Health and revision evidence are independent: HTTP 200 is reachable
     // even if the revision header is malformed, missing, or fallback fails.
-    let revision = if let Some(stamp) = response.headers().get(REVISION_HEADER) {
-        stamp.to_str().ok().and_then(parse_stamp)
-    } else {
-        drop(response);
-        if allow_fallback && still_foreground() {
-            root_revision(client, service)
-        } else {
-            None
-        }
-    };
-    ProbeResult {
+    let missing_stamp = response.headers().get(REVISION_HEADER).is_none();
+    let revision = response.headers().get(REVISION_HEADER)
+        .and_then(|stamp| stamp.to_str().ok()).and_then(parse_stamp);
+    drop(response); // the same credential-free Client retains its connection pool
+    // Publish actual HEAD evidence before even considering the slower legacy GET.
+    on_health(ProbeResult {
         reachability: Reachability::Connected,
         revision,
         health_latency,
+    });
+    // An absent stamp permits legacy fallback; malformed or previously valid
+    // stamps do not. The foreground gate also checks epoch and separate cooldown.
+    if missing_stamp && allow_fallback && still_foreground() {
+        root_revision(client, service)
+    } else {
+        None
     }
 }
 
@@ -554,21 +580,51 @@ pub fn start(
                             continue;
                         }
                         resume_pending = false;
-                        let result = poll_deployed(
+                        let fallback = poll_deployed(
                             &client,
                             service,
                             allow_fallback,
-                            || is_foreground(&window) && active_service(&window) == Some(service),
+                            || {
+                                if !is_foreground(&window) || active_service(&window) != Some(service) {
+                                    return false;
+                                }
+                                let due = worker_state.lock().ok().is_some_and(|mut state| {
+                                    state.get_mut(service).begin_root_poll(Instant::now(), epoch)
+                                });
+                                due && is_foreground(&window) && active_service(&window) == Some(service)
+                            },
+                            |result| {
+                                let still_active =
+                                    is_foreground(&window) && active_service(&window) == Some(service);
+                                let immediate = worker_state.lock().ok().and_then(|mut state| {
+                                    let site = state.get_mut(service);
+                                    // An in-flight HEAD may finish after hide; its
+                                    // revision remains useful but its health is not fresh.
+                                    if site.epoch != epoch { return None; }
+                                    site.record_probe(&result, Instant::now(), still_active, epoch);
+                                    if let Some(revision) = result.revision {
+                                        site.finish_poll(epoch, revision);
+                                    }
+                                    still_active.then(|| Status {
+                                        reachability: site.health,
+                                        update_available: site.pending(),
+                                    })
+                                });
+                                // The state lock is dropped before any UI callback.
+                                // No root response is needed to show verified reachability.
+                                if let Some(status) = immediate {
+                                    if last_status != Some(status) {
+                                        last_status = Some(status);
+                                        on_status(status);
+                                    }
+                                }
+                            },
                         );
-                        let still_active =
-                            is_foreground(&window) && active_service(&window) == Some(service);
-                        if let Ok(mut state) = worker_state.lock() {
-                            let site = state.get_mut(service);
-                            // An in-flight request may finish after hide; its
-                            // revision remains useful but its health is not fresh.
-                            site.record_probe(&result, Instant::now(), still_active, epoch);
-                            if let Some(revision) = result.revision {
-                                site.finish_poll(epoch, revision);
+                        if let Some(revision) = fallback {
+                            if let Ok(mut state) = worker_state.lock() {
+                                // Legacy revision can still be observed after hide,
+                                // but never mutates health or bypasses refresh fencing.
+                                state.get_mut(service).finish_root_poll(epoch, revision, Instant::now());
                             }
                         }
                         // Re-evaluate foreground and publish status immediately
@@ -778,6 +834,41 @@ mod tests {
         state.record_probe(&failure, t, true, 0);
         assert_eq!(state.failures, 0);
         assert_eq!(state.health, Reachability::Unknown);
+    }
+
+    #[test]
+    fn legacy_root_sampling_is_separate_and_rate_limited() {
+        let mut state = ServiceState::default();
+        let t = Instant::now();
+        assert!(state.begin_root_poll(t, 0));
+        // Resume/server Retry may perform a HEAD after five seconds, not a GET.
+        state.retry_requested = true;
+        assert!(!state.begin_root_poll(t + RESUME_MIN_INTERVAL, 0));
+        assert!(!state.begin_root_poll(t + CHECK_INTERVAL, 0));
+        assert!(state.begin_root_poll(t + LEGACY_ROOT_INTERVAL, 0));
+        state.observe(stamp('a'));
+        assert!(!state.begin_root_poll(t + LEGACY_ROOT_INTERVAL * 2, 0));
+    }
+
+    #[test]
+    fn stale_or_new_stamp_never_accepts_legacy_root_result() {
+        let mut state = ServiceState::default();
+        let t = Instant::now();
+        assert!(state.begin_root_poll(t, 0));
+        state.record_health(Reachability::Connected, true);
+        state.finish_root_poll(0, root(1), t);
+        assert_eq!(state.last_revision_success, Some(t));
+        assert_eq!(state.health, Reachability::Connected);
+        state.mark_refreshed();
+        assert!(!state.begin_root_poll(t + LEGACY_ROOT_INTERVAL, 0));
+        state.finish_root_poll(0, root(2), t + LEGACY_ROOT_INTERVAL);
+        assert!(!state.pending());
+        let epoch = state.epoch;
+        assert!(state.begin_root_poll(t + LEGACY_ROOT_INTERVAL, epoch));
+        state.observe(stamp('a'));
+        state.finish_root_poll(epoch, root(3), t + LEGACY_ROOT_INTERVAL * 2);
+        assert_eq!(state.last_revision_success, Some(t));
+        assert!(!state.pending());
     }
 
     #[test]

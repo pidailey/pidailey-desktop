@@ -14,8 +14,8 @@ test('launch uses actual locally bundled Google Sans and an indeterminate finite
     assert.match(style,/@media \(prefers-reduced-motion: reduce\)[\s\S]*?animation: none/);
     assert.match(style,/@media \(forced-colors: active\)/);
     assert.doesNotMatch(style,/\binfinite\b|will-change\s*:|url\(\s*['"]?https?:/i);
-    assert.match(splash,/role="progressbar" aria-label="Opening workspace"/);
-    assert.match(splash,/role="status">Opening workspace/);
+    assert.match(splash,/role="progressbar" aria-label="Starting Pidailey"/);
+    assert.doesNotMatch(splash,/Opening workspace|<p role="status"/);
     assert.doesNotMatch(splash,/aria-valuenow|<script|<form|<iframe|https?:\/\//i);
     assert.match(splash,/font-src 'self'/);
     const splashBuilder=main.slice(main.indexOf('let splash = if auto_launch'),main.indexOf('if let Some(splash) = &splash'));

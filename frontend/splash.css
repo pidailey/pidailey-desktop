@@ -52,13 +52,6 @@ main img {
      Two short cycles, then a static mark: no continuous animation while loading. */
   animation: scan 1.2s cubic-bezier(.45,0,.55,1) 2 both;
 }
-p {
-  color: #aaa;
-  font-size: 13px;
-  line-height: 1.45;
-  margin: -3px 0 0;
-  text-align: center;
-}
 @keyframes arrive {
   from { opacity: .86; transform: translateY(4px); }
   to { opacity: 1; transform: translateY(0); }
@@ -73,7 +66,6 @@ p {
 }
 @media (forced-colors: active) {
   :root { background: Canvas; color: CanvasText; }
-  p { color: CanvasText; }
   .loading-track { border: 1px solid CanvasText; height: 5px; }
   .loading-bar { background: Highlight; }
 }
