@@ -321,12 +321,12 @@ function applyState(raw){
    sessionNeedsRefresh=false;
    freshUntil=Date.now()+next.freshForSeconds*1000;lastForegroundCheck=Date.now();
  }else{
-   if(state.authenticated)sessionNeedsRefresh=true;
-   // Native explicitly signed-out state is authoritative. If transport failed
-   // after a known login, retain only the ability to revoke/refresh, not data.
-   // A signed-out response may also reflect temporary revalidation failure.
-   // After a known login keep only the explicit refresh/revoke path until
-   // native login is verified again or native logout has completed.
+   // New native responses distinguish a retained, unverified session from
+   // an authoritative signed-out state. Older/malformed responses retain the
+   // conservative refresh/revoke path after previously verified access.
+   if(next.sessionRecoveryPending===true)sessionNeedsRefresh=true;
+   else if(next.connected&&next.sessionRecoveryPending===false)sessionNeedsRefresh=false;
+   else if(state.authenticated)sessionNeedsRefresh=true;
    freshUntil=0;
    clearFreshTimer();
  }
@@ -363,7 +363,10 @@ async function refreshState(showError=true){
  try{
    const reply=await transport.call('local_workspace_state');
    if(document.visibilityState!=='visible'){
-     sessionNeedsRefresh=true;
+     // An initial authoritative signed-out response may arrive before the
+     // startup window is shown. Do not turn that into a phantom session.
+     const hidden=normalizeState(reply);
+     sessionNeedsRefresh=sessionNeedsRefresh||state.authenticated||state.authPending||hidden.authenticated||hidden.authPending||hidden.sessionRecoveryPending===true;
      applyState(null);return false;
    }
    applyState(reply);
@@ -459,9 +462,10 @@ async function signIn(){
 async function signOut(){
  if(busy||reading||!(state.authenticated||state.authPending||sessionNeedsRefresh)||document.visibilityState!=='visible')return;
  busy=true;vaultNotice='';clearPending();applyState(null);
- try{await transport.call('native_logout');sessionNeedsRefresh=false;}
+ let confirmed=false;
+ try{await transport.call('native_logout');sessionNeedsRefresh=false;confirmed=true;}
  catch{ /* do not restore or leak previous cached data */ }
- finally{busy=false;await refreshState();if(state.authenticated)setNotice('Sign-out was not confirmed. Please try again.');}
+ finally{busy=false;await refreshState();if(state.authenticated)setNotice('Sign-out was not confirmed. Please try again.');else if(!confirmed){dom['auth-detail'].textContent='Local workspace access is hidden. Server or saved-session revocation could not be confirmed.';}}
 }
 async function openCli(){
  if(busy||reading||!freshWorkspace()||!state.localAvailable||!state.cliAvailable||document.visibilityState!=='visible')return;

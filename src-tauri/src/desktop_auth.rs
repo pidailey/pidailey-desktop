@@ -286,6 +286,8 @@ impl DesktopAuth {
         self.server_lifecycle_enabled&&self.snapshot().is_some_and(|a|a.status=="approved"&&a.access=="full")
     }
     fn clear_lifecycle(&mut self){self.server_lifecycle_enabled=false;self.lifecycle_pending=None;}
+    /// A retained bearer may be refreshed or revoked, but is never presentation authority.
+    pub fn session_recovery_pending(&self)->bool { self.session.is_some()&&self.fresh_for_seconds().is_none() }
     pub fn has_pending(&self)->bool {self.attempt.as_ref().is_some_and(|a|Instant::now()<a.deadline)}
     pub fn snapshot(&self)->Option<&AccountSnapshot>{
         let session=self.session.as_ref()?;
@@ -510,6 +512,7 @@ impl DesktopAuth {
     pub fn get_server_runs(&mut self)->Result<ServerRuns,AuthError>{
         let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
         if current_unix()? >= session.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
+        if !self.snapshot().is_some_and(AccountSnapshot::has_workspace_access){return Err(AuthError::NotSignedIn)}
         let response=match self.client.get(format!("{ORIGIN}{SERVER_RUNS}")).bearer_auth(session.token.as_str()).send(){
             Ok(r)=>r,
             Err(_)=>{self.verified=None;self.clear_lifecycle();return Err(AuthError::Network)}
@@ -524,6 +527,8 @@ impl DesktopAuth {
             Err(e)=>{self.verified=None;self.clear_lifecycle();return Err(e)}
         };
         if !runs.valid(){self.verified=None;self.clear_lifecycle();return Err(AuthError::Invalid)}
+        if current_unix()? >= self.session.as_ref().ok_or(AuthError::NotSignedIn)?.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
+        if !self.snapshot().is_some_and(AccountSnapshot::has_workspace_access){self.verified=None;self.clear_lifecycle();return Err(AuthError::NotSignedIn)}
         Ok(runs)
     }
     /// Fixed selected framework read, only from a currently verified approved
@@ -634,6 +639,18 @@ fn validate_saved_status(saved:&SavedSession,reply:StatusReply)->Result<AccountS
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]fn retained_unverified_bearer_is_recovery_only(){
+        let mut auth=DesktopAuth::new().unwrap();
+        assert!(!auth.session_recovery_pending());
+        let id=URL_SAFE_NO_PAD.encode([1u8;16]);
+        auth.session=Some(Session{token:Zeroizing::new(URL_SAFE_NO_PAD.encode([2u8;32])),account_id:id.clone(),expires_at:current_unix().unwrap()+300});
+        assert!(auth.session_recovery_pending());
+        assert!(auth.snapshot().is_none());assert!(auth.verified_generation().is_none());assert!(!auth.server_lifecycle_available());
+        auth.verified=Some((AccountSnapshot{account_id:id,email:"test@example.test".into(),status:"approved".into(),access:"full".into(),revision:1},Instant::now()-FRESH_FOR));
+        assert!(auth.session_recovery_pending());assert!(auth.snapshot().is_none());
+        auth.invalidate_session().unwrap();
+        assert!(!auth.session_recovery_pending());assert!(auth.snapshot().is_none());
+    }
     #[test]fn canonical_token_shapes(){assert!(base64url_exact(&URL_SAFE_NO_PAD.encode([0u8;32]),43,32));assert!(!base64url_exact(&format!("{}B","A".repeat(42)),43,32));assert!(!base64url_exact(&"A".repeat(22),43,32))}
     #[test]fn fixed_server_projection_requires_canonical_graph_order(){
         let mut runs:ServerRuns=serde_json::from_value(json!({

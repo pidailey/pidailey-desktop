@@ -409,3 +409,10 @@ test('assigned Windows agent scope confirmation remains independent of pipe and 
  assert.equal(approve.command,null);assert.deepEqual(buildAgentPairDecision(approve,true),{command:'native_agent_mcp_decide',request:{attemptId:raw.attemptId,approve:true}});
  assert.equal(normalizeAgentPair(raw,agentTarget,'unix_socket'),null);
 });
+
+test('contradictory recovery and verified authority is rejected; retained session hides saved identity and runs',()=>{
+ const contradiction=normalizeState({...signed,sessionRecoveryPending:true});
+ assert.equal(contradiction.authenticated,false);assert.equal(contradiction.workspaceAccess,false);assert.deepEqual(contradiction.runs,[]);
+ const pending=normalizeState({authenticated:false,authPending:true,pairingCode:'ABCD-1234',expiresIn:300,sessionRecoveryPending:true,savedSessionAvailable:true,runs:[run]});
+ assert.equal(pending.sessionRecoveryPending,true);assert.equal(pending.authPending,false);assert.equal(pending.savedSessionAvailable,false);assert.equal(pending.account,null);assert.deepEqual(pending.runs,[]);
+});

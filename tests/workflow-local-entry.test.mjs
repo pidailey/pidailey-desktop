@@ -826,3 +826,48 @@ test('hidden Windows read-only pending pipe display is scrubbed and no native ba
    await ids['mcp-refresh'].emit('click');await ids['mcp-approve'].emit('click');await turn();assert.equal(calls.length,count);
  }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
 });
+
+test('fresh hidden-start signed-out reply does not block sign-in on foreground',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let release,reads=0;const calls=[];
+ globalThis.__TAURI_INTERNALS__={async invoke(command){
+  calls.push(command);
+  if(command==='local_workspace_state'){
+    reads++;if(reads===1)return new Promise(resolve=>{release=resolve;});
+    return {authenticated:false,authPending:false,sessionRecoveryPending:false};
+  }
+  throw Error('unexpected command');
+ }};
+ try{
+  await import('../frontend/workflow-local.mjs?auth-hidden-signedout-regression');await turn();
+  assert.equal(typeof release,'function');
+  doc.visibilityState='hidden';doc.listeners.visibilitychange?.();
+  release({authenticated:false,authPending:false,sessionRecoveryPending:false});await turn();
+  doc.visibilityState='visible';doc.listeners.visibilitychange?.();await turn();await turn();
+  assert.equal(reads,2);assert.equal(ids.workspace.hidden,true);
+  assert.equal(ids['sign-in'].hidden,false);assert.equal(ids['auth-sign-out'].hidden,true);
+  assert.match(ids['auth-heading'].textContent,/Sign in to Pidailey/);
+  assert.deepEqual(calls,['local_workspace_state','local_workspace_state']);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+
+test('retained unverified native session offers only recovery or sign-out, then explicit authoritative logout permits login',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let raw={authenticated:false,sessionRecoveryPending:true};const calls=[];
+ globalThis.__TAURI_INTERNALS__={async invoke(command){
+   calls.push(command);
+   if(command==='local_workspace_state')return structuredClone(raw);
+   if(command==='native_logout'){raw={authenticated:false,sessionRecoveryPending:false};return {};}
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?native-recovery-guard');await turn();
+   assert.equal(ids.workspace.hidden,true);assert.equal(ids['sign-in'].hidden,true);
+   assert.equal(ids['auth-sign-out'].hidden,false);assert.match(ids['auth-heading'].textContent,/Verify/);
+   await ids['auth-refresh'].emit('click');await turn();
+   assert.equal(ids['sign-in'].hidden,true);
+   await ids['auth-sign-out'].emit('click');await turn();
+   assert.equal(ids['sign-in'].hidden,false);assert.equal(ids['auth-sign-out'].hidden,true);
+   assert.equal(calls.filter(x=>x==='native_logout').length,1);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});

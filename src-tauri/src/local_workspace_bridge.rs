@@ -53,7 +53,7 @@ fn pending(pair: &Pair) -> Option<Value> {
 }
 
 fn empty(reason: &str) -> Value {
-    json!({"authenticated":false,"authPending":false,"workspaceAccess":false,"serverFrameworkListAvailable":false,"serverLifecycleAvailable":false,"savedSessionAvailable":false,"sessionVaultAvailable":false,"sessionRemembered":false,"localAvailable":false,
+    json!({"authenticated":false,"authPending":false,"sessionRecoveryPending":false,"workspaceAccess":false,"serverFrameworkListAvailable":false,"serverLifecycleAvailable":false,"savedSessionAvailable":false,"sessionVaultAvailable":false,"sessionRemembered":false,"localAvailable":false,
         "canCreate":false,"retryAvailable":false,"mcpAvailable":false,"mcpTransport":null,"agentMcpAvailable":false,"cliAvailable":false,"cliWriteAvailable":false,"localReason":reason,"serverStatus":"unknown","runs":[]})
 }
 
@@ -116,6 +116,7 @@ fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
                 view["account"]=account_view(a);
                 view["serverStatus"]=json!("online");
             }
+            view["sessionRecoveryPending"]=json!(auth.session_recovery_pending());
             vault_view(&mut view,auth);
             return Ok(view);
         }
@@ -152,7 +153,7 @@ fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
         }
         _=>{output["localReason"]=json!("The private local runtime or workspace is unavailable.");}
     }
-    let Some(remaining)=auth.fresh_for_seconds() else {bridge.cancel_mcp();return Ok(empty("Refresh to verify your session."));};
+    let Some(remaining)=auth.fresh_for_seconds() else {bridge.cancel_mcp();let mut view=empty("Refresh to verify your session.");view["sessionRecoveryPending"]=json!(auth.session_recovery_pending());return Ok(view);};
     output["freshForSeconds"]=json!(remaining);
     Ok(output)
 }
