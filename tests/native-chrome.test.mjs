@@ -84,7 +84,7 @@ test('native chrome and terminal cannot enlarge the remote WebView trust boundar
   assert.match(recoveryFixture,/Command::new\(std::env::current_exe\(\)\.unwrap\(\)\)/);
   assert.match(recoveryFixture,/"--ignored","--exact","desktop_mcp_socket_recovery::linux::tests::crash_child"/);
   const windowsMcp=resolve(root,"src-tauri/src/desktop_mcp_windows.rs");
-  const windowsMcpSrc=readFileSync(windowsMcp,'utf8');
+  const windowsMcpSrc=readFileSync(windowsMcp,'utf8').replace(/\r\n/g,'\n');
   const windowsMcpCut=windowsMcpSrc.indexOf('#[cfg(test)]\nfn connect_fixture');
   assert.ok(windowsMcpCut>0);
   assert.doesNotMatch(windowsMcpSrc.slice(0,windowsMcpCut),/\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);

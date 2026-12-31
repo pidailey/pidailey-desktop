@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';import {readFileSync} from 'node:fs';
-const read=p=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
+const read=p=>readFileSync(new URL('../'+p,import.meta.url),'utf8').replace(/\r\n/g,'\n');
 test('production-capable native adapter compiles on Windows but release feature and review gate remain closed',()=>{
  const win=read('src-tauri/src/desktop_mcp_windows.rs');
  assert.match(read('src-tauri/src/main.rs'),/#\[cfg\(target_os="windows"\)\]\s*mod desktop_mcp_windows/);
