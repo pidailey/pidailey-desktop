@@ -448,6 +448,11 @@ class LocalWorkspace(base.Engine):
                 and s["agent"] in allowed and type(s["attempt"]) is int
                 and 1 <= s["attempt"] <= base.LIMIT_ATTEMPTS
             ]
+        result["retry_actions"] = []
+        if (sys.platform.startswith("linux") or sys.platform=="win32") and self._principal.access=="full" and self._principal.agent_id is None and run["revision"]<MAX_REVISION:
+            result["retry_actions"] = [{"stage_id":s["id"],"expected_attempt":s["attempt"]}
+                        for s in stages if s["state"]=="rejected_local" and type(s["attempt"]) is int
+                        and 1<=s["attempt"]<base.LIMIT_ATTEMPTS]
         return result
 
     def list_definitions(self):
@@ -627,10 +632,107 @@ class LocalWorkspace(base.Engine):
             raise StoreError("exact reviewed local attempt required")
         return super().review(run_id, stage_id, decision, confirmed_gates, expected_attempt=expected_attempt)
 
-    def retry_rejected(self, run_id, stage_id):
-        # The recovered retry implementation lacks an exact run revision/attempt
-        # CAS and has filesystem side effects. Keep unavailable until integrated.
-        raise StoreError("local retry requires verified native revision support")
+    def retry_rejected(self, run_id, stage_id, *, graph=None, run_instance=None,
+                       expected_revision=None, expected_attempt=None, confirmed=False):
+        """Explicit owner retry; never adopt an orphan or discard old evidence.
+
+        Linux descriptor fsync or Windows checked NTFS write-through rename
+        prepares filesystem state before SQLite commit. If interrupted,
+        a new directory may remain unreferenced: later retry refuses to adopt
+        it, and never removes it. Same-UID external mutation is out of scope.
+        """
+        from . import artifacts as a
+        self._current(write=True, human=True)
+        rid, sid = _valid(run_id, RUN), _valid(stage_id, IDENT)
+        linux = sys.platform.startswith("linux") and a._supported() and os.mkdir in os.supports_dir_fd
+        windows = sys.platform == "win32"
+        if (not (linux or windows)
+                or confirmed is not True or type(graph) is not str or graph not in self._g
+                or type(run_instance) is not str or INSTANCE.fullmatch(run_instance) is None
+                or type(expected_revision) is not int or not 1 <= expected_revision < MAX_REVISION
+                or type(expected_attempt) is not int or not 1 <= expected_attempt < base.LIMIT_ATTEMPTS):
+            raise StoreError("reviewed local retry unavailable")
+        def private_identity(fd):
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise StoreError("reviewed local retry unavailable")
+            return a._directory_identity(info)
+        flags = (os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)) if linux else 0
+        # Hold directory descriptors through commit, not just until the SQL
+        # update. No recursive cleanup if commit result is uncertain.
+        with contextlib.ExitStack() as close:
+            with self._db(True) as c:
+                self._current(write=True, human=True)
+                run, step, row = self._stage(c, rid, sid)
+                if (run["graph"] != graph or run["instance"] != run_instance
+                        or run["revision"] != expected_revision
+                        or row["state"] != "rejected_local" or row["attempt"] != expected_attempt
+                        or c.execute("PRAGMA synchronous").fetchone()[0] < 2):
+                    raise StoreError("reviewed local retry unavailable")
+                # An existing downstream active or reviewed stage should not be
+                # possible under the graph's dependency gates. Refuse rather
+                # than reset other stages if records have unexpected state.
+                stages = self._stages(c, run)
+                after = False
+                for stage in self._g[graph]:
+                    if stage["id"] == sid:
+                        after = True
+                        continue
+                    if after and next(r for r in stages if r["id"] == stage["id"])["state"] != "assigned":
+                        raise StoreError("reviewed local retry unavailable")
+                old = self._folder(rid, sid, expected_attempt)
+                for directory in (self._root / DIRECTORY, old.parent.parent, old.parent, old):
+                    _private(directory, True)
+                new_attempt = expected_attempt + 1
+                # Never adopt future database evidence.
+                for table in ("artifacts", "gates", "events"):
+                    if c.execute(f"SELECT 1 FROM {table} WHERE run_id=? AND stage_id=? AND attempt>=? LIMIT 1",
+                                 (rid,sid,new_attempt)).fetchone() is not None:
+                        raise StoreError("reviewed local retry unavailable")
+                if windows:
+                    from .windows_local import prepare_retry_directory
+                    guard=close.enter_context(prepare_retry_directory(old,new_attempt))
+                    guard.recheck()
+                else:
+                    parent = a._open_directory(old.parent)
+                    close.callback(os.close, parent)
+                    parent_id = private_identity(parent)
+                    old_fd = os.open(old.name, flags, dir_fd=parent)
+                    close.callback(os.close, old_fd)
+                    old_id = private_identity(old_fd)
+                    new_name = f"attempt-{new_attempt}"
+                    os.mkdir(new_name, mode=0o700, dir_fd=parent)
+                    new_fd = os.open(new_name, flags, dir_fd=parent)
+                    close.callback(os.close,new_fd)
+                    new_id = private_identity(new_fd)
+                    if os.listdir(new_fd):
+                        raise StoreError("reviewed local retry unavailable")
+                    # Persist the new empty directory and its parent name before
+                    # writing SQLite state. Filesystem failures preserve the
+                    # rejected stage and any unreferenced directory for review.
+                    os.fsync(new_fd)
+                    os.fsync(parent)
+                    recheck = a._open_directory(old.parent)
+                    close.callback(os.close,recheck)
+                    if (private_identity(recheck) != parent_id
+                            or a._directory_identity(os.stat(old.name,dir_fd=recheck,follow_symlinks=False)) != old_id
+                            or a._directory_identity(os.stat(new_name,dir_fd=recheck,follow_symlinks=False)) != new_id):
+                        raise StoreError("reviewed local retry unavailable")
+                updated = c.execute(
+                    "UPDATE stages SET state='assigned',attempt=?,progress=0 WHERE run_id=? AND id=? AND state='rejected_local' AND attempt=?",
+                    (new_attempt,rid,sid,expected_attempt))
+                if updated.rowcount != 1:
+                    raise StoreError("reviewed local retry unavailable")
+                self._event(c,rid,sid,new_attempt,"retry_local")
+                if self._run(c,rid)["revision"] != expected_revision+1:
+                    raise StoreError("reviewed local retry unavailable")
+                if windows:
+                    guard.recheck()
+                result = {"scope":SCOPE,"execution_mode":"local","run_id":rid,"graph":graph,
+                          "run_instance":run_instance,"stage_id":sid,"attempt":new_attempt,
+                          "revision":expected_revision+1,"state":"assigned","artifacts_retained":True,
+                          "cloud_completed":False,"publication_authorized":False}
+        return result
 
     def events(self, run_id, after=0):
         self._current(human=True)

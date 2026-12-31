@@ -37,4 +37,5 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Grap
 keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gtk = "=0.19.0"
 keyring = { version = "=3.6.3", default-features = false, features = ["async-secret-service", "async-io", "crypto-rust"] }

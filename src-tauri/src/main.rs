@@ -4,13 +4,16 @@ mod main_window;
 mod local_workspace_window;
 mod local_workspace_bridge;
 mod desktop_auth;
+mod server_lifecycle;
 mod desktop_session_vault;
 mod sdk_handoff;
+#[cfg(any(target_os="linux",target_os="windows"))]
+mod sdk_handoff_write;
 mod desktop_mcp_broker;
 mod desktop_mcp_external;
+mod desktop_mcp_socket_recovery;
 #[cfg(target_os="windows")]
 mod desktop_mcp_windows;
-mod desktop_mcp_socket_recovery;
 mod local_mcp_pair;
 mod desktop_mcp_agent_broker;
 mod local_agent_grant;
@@ -508,11 +511,17 @@ fn main() {
             local_workspace_bridge::local_review_details,
             local_workspace_bridge::local_approve_gate,
             local_workspace_bridge::local_review_stage,
+            local_workspace_bridge::local_retry_rejected,
             local_workspace_bridge::native_server_runs,
+            local_workspace_bridge::native_server_framework_runs,
+            local_workspace_bridge::native_server_lifecycle_prepare,
+            local_workspace_bridge::native_server_lifecycle_confirm,
+            local_workspace_bridge::native_server_lifecycle_cancel,
             local_workspace_bridge::native_cli,
             local_workspace_bridge::native_session_resume,
             local_workspace_bridge::native_session_remember,
             local_workspace_bridge::native_session_forget,
+            local_workspace_bridge::native_cli_write_request,
             local_mcp_pair::native_mcp_start,
             local_mcp_pair::native_mcp_status,
             local_mcp_pair::native_mcp_decide,

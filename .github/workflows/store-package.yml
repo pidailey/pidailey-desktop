@@ -53,6 +53,18 @@ jobs:
           rustup default "$RUST_VERSION"
           rustup target add "$RUST_TARGET"
 
+      - name: Stage exact pinned Windows CPython resources
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p "test_bundled_resources.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s tests -p "test_windows_python_package.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/prepare-windows-python.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/verify-bundled-resources.py --platform windows --resource-root src-tauri
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Install dependencies and run tests
         shell: bash
         run: |

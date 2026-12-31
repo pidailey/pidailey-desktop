@@ -208,17 +208,17 @@ mod linux {
         if fd < 0 { return Err(unavailable()) }
         Ok(unsafe { File::from_raw_fd(fd) })
     }
-    fn sealed_receiver() -> io::Result<File> {
-        if RECEIVER.is_empty() || RECEIVER.len() > 32 * 1024 { return Err(unavailable()) }
+    fn sealed_receiver(bytes:&[u8]) -> io::Result<File> {
+        if bytes.is_empty() || bytes.len() > 32 * 1024 { return Err(unavailable()) }
         let fd = unsafe { memfd_create(b"pidailey-sdk-receiver\0".as_ptr().cast(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
         if fd < 0 { return Err(unavailable()) }
         let mut file = unsafe { File::from_raw_fd(fd) };
-        file.write_all(RECEIVER)?;
+        file.write_all(bytes)?;
         file.seek(SeekFrom::Start(0))?;
         if unsafe { fcntl(fd, F_ADD_SEALS, ALL_SEALS) } != 0 || unsafe { fcntl(fd, F_GET_SEALS) } != ALL_SEALS { return Err(unavailable()) }
         Ok(file)
     }
-    enum Launch { Installed(PathBuf), Bundled(PathBuf) }
+    enum Launch { Installed(PathBuf), Bundled(PathBuf), BundledWrite(PathBuf) }
     fn pty() -> io::Result<(File, File, String)> {
         let fd = unsafe { posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC) };
         if fd < 0 { return Err(unavailable()) }
@@ -260,13 +260,16 @@ mod linux {
     // This deliberately supports only verified system xterm, not arbitrary
     // terminal daemons that may discard inherited fds or reparent children.
     fn launch_window(xterm: &Path, master: &File, name: &str) -> io::Result<Child> {
+        launch_window_title(xterm,master,name,"Pidailey Local SDK")
+    }
+    fn launch_window_title(xterm: &Path, master: &File, name: &str, title:&'static str) -> io::Result<Child> {
         let mut cmd = Command::new(xterm);
         base_env(&mut cmd, None);
         for key in ["DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR"] {
             if let Some(value) = env::var_os(key) { cmd.env(key, value); }
         }
         cmd.arg(format!("-S{name}/{PTY_MASTER_FD}"))
-            .args(["-T", "Pidailey Local SDK", "+l", "-ut", "-xrm", "*allowSendEvents: false"])
+            .args(["-T", title, "+l", "-ut", "-xrm", "*allowSendEvents: false"])
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let fd = master.as_raw_fd();
         // Only async-signal-safe libc calls before exec.
@@ -282,8 +285,9 @@ mod linux {
                 base_env(&mut cmd, Some(sdk));
                 cmd
             }
-            Launch::Bundled(python) => {
-                let file = sealed_receiver()?;
+            Launch::Bundled(python)|Launch::BundledWrite(python) => {
+                let bytes=if matches!(launch,Launch::BundledWrite(_)){include_bytes!("sdk_handoff_write_receiver.py").as_slice()}else{RECEIVER};
+                let file = sealed_receiver(bytes)?;
                 receiver = Some(duplicate_high(file.as_raw_fd())?);
                 let mut cmd = Command::new(python);
                 base_env(&mut cmd, None);
@@ -294,7 +298,7 @@ mod linux {
                 cmd
             }
         };
-        cmd.env("TERM", "xterm-256color").arg("--desktop-handoff")
+        cmd.env("TERM", "xterm-256color").arg(if matches!(launch,Launch::BundledWrite(_)){"--desktop-write-handoff-v2"}else{"--desktop-handoff"})
             .stdin(Stdio::from(slave.try_clone()?)).stdout(Stdio::from(slave.try_clone()?)).stderr(Stdio::from(slave));
         let fd = high_socket.as_raw_fd();
         let receiver_fd = receiver.as_ref().map(AsRawFd::as_raw_fd);
@@ -449,6 +453,14 @@ mod linux {
         rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| Err(unavailable()))
     }
 
+    pub(super) fn open_write<P:crate::sdk_handoff_write::LocalWriteProvider>(grant:crate::sdk_handoff_write::ConfirmedWriteGrant,provider:P)->io::Result<()>{
+        write_path::open(grant,provider)
+    }
+    mod write_path {
+        use super::*;
+        include!("sdk_handoff_write_transport.rs");
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -504,4 +516,23 @@ mod linux {
             assert!(parse(r#"{"v":1,"seq":1,"op":"list","op":"identity"}"#).is_err());
         }
     }
+}
+
+
+/// Future native human consent only. No public IPC entry point or installed
+/// SDK fallback; verified bundled receiver, Linux OS direct-child path only.
+#[cfg(target_os="linux")]
+pub(crate) fn open_local_write_terminal<P:crate::sdk_handoff_write::LocalWriteProvider>(
+    grant:crate::sdk_handoff_write::ConfirmedWriteGrant,provider:P)->io::Result<()>{
+    linux::open_write(grant,provider)
+}
+
+
+/// Inactive future Windows transport. No Windows availability flag or UI
+/// caller until native consent and writable target handshake are proved.
+#[cfg(target_os="windows")]
+#[allow(dead_code)]
+pub(crate) fn open_windows_local_write_terminal<P:crate::sdk_handoff_write::LocalWriteProvider>(
+    verified_python:&std::path::Path,grant:crate::sdk_handoff_write::ConfirmedWriteGrant,provider:P)->io::Result<()>{
+    windows_handoff::open_write(verified_python,grant,provider)
 }

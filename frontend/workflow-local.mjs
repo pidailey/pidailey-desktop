@@ -1,21 +1,25 @@
 import {
   CATALOG, GRAPHS, AGENTS, AGENT_LABELS, GRAPH_LABELS,
   graphFor, graphLabel, buildCreateRequest, buildDeleteRequest, unavailableState,
-  normalizeState, normalizeServerRuns, normalizeMcpState, buildMcpDecision, pendingPairing, createTransport,
+  normalizeState, normalizeServerRuns, normalizeServerFrameworkRuns, isGenericFramework, normalizeMcpState, buildMcpDecision, pendingPairing, createTransport,
   buildReviewTarget, normalizeReviewDetails, buildReviewDecision, reviewReceiptMatches,
-  buildAgentTarget, normalizeAgentPair, buildAgentPairDecision
+  buildAgentTarget, normalizeAgentPair, buildAgentPairDecision,
+  buildRetryTarget, buildRetryRequest, retryReceiptMatches, retryReadbackMatches, normalizeCliWriteReply,
+  serverGenericDefinition, buildServerLifecycleIntent, normalizeServerLifecycleReview, buildServerLifecycleConfirmation, normalizeServerLifecycleReceipt
 } from './workflow-local-model.mjs';
 
 const $=id=>document.getElementById(id);
 const dom=Object.fromEntries([
   'auth','auth-heading','auth-detail','pairing-display','pairing-code','pairing-countdown',
   'sign-in','session-resume','auth-vault','auth-vault-detail','auth-session-action','auth-vault-status','workspace-vault','workspace-vault-detail','workspace-session-action','workspace-vault-status','auth-refresh','auth-sign-out','workspace','frameworks','account-name','account-role','sign-out',
-  'context-name','workspace-heading','workspace-subtitle','refresh','native-cli','server-indicator','mcp-open','create-run','mode-local',
+  'context-name','workspace-heading','workspace-subtitle','refresh','native-cli','native-cli-write','server-indicator','mcp-open','create-run','mode-local',
   'mode-server','workspace-notice','runs-section','runs-heading','run-count','run-search','run-list','run-empty',
   'create-dialog','create-form','run-id','format','run-type','topic-field','topic','reference-field',
   'reference-url','assignments','create-error','submit-create','delete-dialog','delete-description',
   'delete-error','cancel-delete','confirm-delete',
   'agent-mcp-open','agent-transport-description','agent-pair-dialog','agent-pair-close','agent-pair-status','agent-pair-scope','agent-pair-run','agent-pair-stage','agent-pair-agent','agent-pair-attempt','agent-pair-command-panel','agent-pair-command-label','agent-pair-command','agent-pair-select','agent-pair-peer','agent-pair-executable','agent-pair-pid','agent-pair-parent','agent-pair-parent-pid','agent-pair-error','agent-pair-refresh','agent-pair-reject','agent-pair-approve','agent-pair-cancel',
+  'server-lifecycle-dialog','server-lifecycle-heading','server-lifecycle-close','server-lifecycle-context','server-lifecycle-status','server-lifecycle-inputs','server-run-id','server-video-fields','server-format','server-run-type','server-topic-field','server-topic','server-reference-field','server-reference','server-brief','server-effort-field','server-effort','server-generic-fields','server-input-safe','server-lifecycle-review','server-review-run','server-review-head','server-review-revision','server-review-instance','server-reviewed-fields','server-review-consequence','server-confirm-check','server-confirm-label','server-quote','server-confirm-quote','server-review-expiry','server-lifecycle-error','server-lifecycle-cancel','server-lifecycle-prepare','server-lifecycle-confirm',
+  'retry-dialog','retry-close','retry-context','retry-attempt','retry-confirm','retry-error','retry-cancel','retry-submit',
   'review-dialog','review-heading','review-close','review-cancel','review-context','review-status','review-info','review-agent','review-attempt','review-digest','review-artifacts','review-gate-field','review-gate-label','review-gates','review-confirm','review-error','review-reject','review-approve',
   'mcp-transport-description','mcp-dialog','mcp-close','mcp-status','mcp-command-panel','mcp-command-label','mcp-command','mcp-select','mcp-peer',
   'mcp-peer-executable','mcp-peer-pid','mcp-parent-executable','mcp-parent-pid','mcp-error','mcp-refresh','mcp-start','mcp-deny','mcp-approve','mcp-cancel'
@@ -29,6 +33,8 @@ let freshUntil=0,freshTimer=null,sessionNeedsRefresh=false,lastForegroundCheck=0
 let firstConnectionObserved=false,firstDisplayRetryUsed=false,firstDisplayRetryQueued=false;
 let authDeadline=0,authCode=null,pollTimer=null,lastPoll=0,pollCount=0;
 let agentPairView=null,agentPairTarget=null,agentPairBusy=false,agentPairEpoch=0,agentPairDeadline=0,agentPairTimer=null,agentPairLastStatus=0,agentPairPollCount=0,agentPairDecision=null,agentPairError="";
+let serverLifecycleReview=null,serverLifecycleScope=null,serverLifecycleBusy=false,serverLifecycleEpoch=0,serverLifecycleDeadline=0,serverLifecycleTimer=null,serverLifecycleBlocked=false,serverGenericInputs={};
+let retryTarget=null,retryEpoch=0,retryBusy=false;
 let reviewTarget=null,reviewKind=null,reviewDetails=null,reviewEpoch=0,reviewBusy=false;
 let mcpView=null,mcpBusy=false,mcpEpoch=0,mcpTimer=null,mcpDeadline=0,mcpError='',mcpLastStatus=0,mcpPollCount=0,mcpLocalDecision=null;
 
@@ -95,7 +101,7 @@ function renderAuth(){
  renderVault();
  const allowed=state.authenticated&&state.workspaceAccess;
  dom.auth.hidden=allowed;dom.workspace.hidden=!allowed;
- if(!allowed){dom['native-cli'].hidden=true;dom['mcp-open'].hidden=true;dom['agent-mcp-open'].hidden=true;}
+ if(!allowed){dom['native-cli'].hidden=true;dom['native-cli-write'].hidden=true;dom['mcp-open'].hidden=true;dom['agent-mcp-open'].hidden=true;}
  if(state.authenticated){clearPending();dom['pairing-display'].hidden=true;dom['pairing-code'].textContent='';dom['pairing-countdown'].textContent='';}
  if(allowed){dom['auth-sign-out'].hidden=true;dom['auth-detail'].textContent='';return;}
  const waiting=!state.authenticated&&state.authPending&&authDeadline>Date.now()&&authCode!==null&&pollCount<120;
@@ -138,7 +144,8 @@ function node(tag,cls,text){
  const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=String(text);return el;
 }
 function clearServer(){serverEpoch++;serverSnapshot=null;serverReading=false;}
-function setFramework(id){if(!CATALOG.some(f=>f.id===id)||framework===id)return;framework=id;clearServer();clearReview(true);clearAgentPair(true);dom['run-search'].value='';opNotice='';renderWorkspace();if(mode==='server'&&framework==='video')void refreshServer();}
+function serverFrameworkAvailable(id){return id==='video'||(state.serverFrameworkListAvailable&&isGenericFramework(id));}
+function setFramework(id){if(busy||!CATALOG.some(f=>f.id===id)||framework===id)return;framework=id;clearServer();clearServerLifecycle(true);serverLifecycleBlocked=false;clearReview(true);clearAgentPair(true);clearRetry(true);dom['run-search'].value='';opNotice='';renderWorkspace();if(mode==='server'&&serverFrameworkAvailable(framework))void refreshServer();}
 function rebuildFrameworks(){
  const fragment=document.createDocumentFragment();
  for(const f of CATALOG){
@@ -189,13 +196,45 @@ function renderLocalRuns(){
       }
       card.append(actions);
    }
+   if(state.retryAvailable&&run.retryActions.length){
+      const actions=node('div','review-actions');
+      for(const action of run.retryActions){
+        const row=node('div','review-action');
+        row.append(node('span','muted',GRAPHS[run.graph].find(s=>s.id===action.stageId).label+' · Rejected, attempt '+action.expectedAttempt));
+        const b=node('button','','Retry stage');b.type='button';b.disabled=busy||reading||retryBusy;
+        b.addEventListener('click',()=>openRetry(run,action));row.append(b);actions.append(row);
+      }
+      card.append(actions);
+   }
    f.append(card);
  }
  dom['run-list'].replaceChildren(f);
  dom['run-empty'].hidden=rows.length!==0;
  dom['run-empty'].textContent=search?'No matching runs.':'No local runs yet.';
 }
+function renderGenericServerRuns(){
+ const search=dom['run-search'].value.toLocaleLowerCase().trim();
+ const rows=(serverSnapshot?.runs??[]).filter(run=>!search||run.runId.toLocaleLowerCase().includes(search));
+ dom['run-count'].textContent=String(rows.length);
+ const f=document.createDocumentFragment();
+ for(const run of rows){
+   const card=node('article','run-card server-card');
+   const info=node('div','run-info');
+   info.append(node('div','run-title',run.runId));
+   const meta=node('div','run-meta');
+   meta.append(node('span','',CATALOG.find(x=>x.id===framework)?.label??''),node('span','','·'),node('span','','Server'));
+   info.append(meta);
+   const side=node('div','run-side');
+   side.append(node('span','badge','Read-only list'));
+   appendServerDeleteReview(side,run);
+   card.append(info,side);f.append(card);
+ }
+ dom['run-list'].replaceChildren(f);
+ dom['run-empty'].hidden=rows.length!==0;
+ dom['run-empty'].textContent=search?'No matching server runs.':'No runs in the current server list.';
+}
 function renderServerRuns(){
+ if(isGenericFramework(framework)){renderGenericServerRuns();return;}
  const projection=serverSnapshot;
  const search=dom['run-search'].value.toLocaleLowerCase().trim();
  const rows=(projection?.runs??[]).filter(run=>!search||[run.runId,graphLabel(run.graph)].some(t=>t.toLocaleLowerCase().includes(search)));
@@ -210,6 +249,7 @@ function renderServerRuns(){
    info.append(meta);
    const side=node('div','run-side');
    side.append(node('span','badge',`${run.steps.filter(x=>x.state==='done').length}/${run.steps.length} steps`));
+   appendServerDeleteReview(side,run);
    const stages=node('div','server-stage-list');
    for(const [index,step] of run.steps.entries()){
       const row=node('div','server-stage');
@@ -241,24 +281,28 @@ function renderWorkspace(){
  dom['refresh'].disabled=busy||reading||serverReading;
  dom['native-cli'].hidden=!state.cliAvailable;
  dom['native-cli'].disabled=busy||reading;
+ dom['native-cli-write'].hidden=!(state.cliWriteAvailable&&state.localAvailable&&mode==='local'&&framework==='video');
+ dom['native-cli-write'].disabled=busy||reading;
  dom['mcp-open'].hidden=!(state.mcpAvailable&&state.localAvailable&&mode==='local');
  dom['mcp-open'].disabled=busy||reading;
  dom['agent-mcp-open'].hidden=!(state.agentMcpAvailable&&state.localAvailable&&mode==='local');
  dom['agent-mcp-open'].disabled=busy||reading;
  dom['sign-out'].disabled=busy||reading;
  const localReady=mode==='local'&&selected.available&&state.localAvailable;
- const serverReady=mode==='server'&&selected.available&&serverSnapshot!==null;
- dom['create-run'].disabled=!localReady||!state.canCreate||busy||reading;
+ const serverReady=mode==='server'&&serverFrameworkAvailable(framework)&&serverSnapshot!==null;
+ dom['create-run'].disabled=!(localReady&&state.canCreate||serverReady&&serverLifecycleReady())||busy||reading;
  dom['runs-section'].hidden=!localReady&&!serverReady;
  dom['runs-heading'].textContent=mode==='server'?'Server runs':'Local runs';
  if(mode==='server'){
-   if(!selected.available)dom['workspace-notice'].textContent='This framework is retained in the catalog. Native server view is not enabled for it yet.';
+   if(!serverFrameworkAvailable(framework))dom['workspace-notice'].textContent='This framework is retained in the catalog. Native server view is not enabled for it yet.';
    else if(serverReading)dom['workspace-notice'].textContent='Checking authenticated server workspace…';
    else if(!serverSnapshot)dom['workspace-notice'].textContent='Authenticated server metadata is unavailable. No local or cached run data substitutes for it.';
    else {
      const observed=serverSnapshot.freshness.observedAt;
      const label=serverSnapshot.freshness.stale?'Stale server snapshot':'Verified server snapshot';
-     dom['workspace-notice'].textContent=label+(observed?` · Observed ${observed}`:'')+' · Read-only. Server actions are not enabled here.';
+     const lifecycleText=state.serverLifecycleAvailable?' · Lifecycle actions require an exact native review.':'';
+     const listText=isGenericFramework(framework)?(state.serverLifecycleAvailable?' · Read-only list. Run details are not available.':' · Read-only list. Run details and server actions are not available.'):(state.serverLifecycleAvailable?' · Read-only run status.':' · Read-only. Server actions are not enabled here.');
+     dom['workspace-notice'].textContent=label+(observed?` · Observed ${observed}`:'')+listText+lifecycleText+(opNotice?' · '+opNotice:'');
    }
  }
  else if(!selected.available)dom['workspace-notice'].textContent='This framework is retained in the catalog. Local execution is not enabled for it yet.';
@@ -288,7 +332,7 @@ function applyState(raw){
  }
  if(marker!==sessionMarker){
    vaultNotice='';
-   mode='local';framework='video';opNotice='';dom['run-search'].value='';deleteTarget=null;clearServer();clearMcp(true);clearReview(true);clearAgentPair(true);
+   mode='local';framework='video';opNotice='';dom['run-search'].value='';deleteTarget=null;clearServer();clearMcp(true);clearReview(true);clearAgentPair(true);clearRetry(true);clearServerLifecycle(true);serverLifecycleBlocked=false;
    if(dom['create-dialog'].open)dom['create-dialog'].close();
    if(dom['delete-dialog'].open)dom['delete-dialog'].close();
  }
@@ -296,6 +340,8 @@ function applyState(raw){
  if(!next.mcpAvailable||!next.localAvailable||!next.workspaceAccess)clearMcp(true);
  if(!next.agentMcpAvailable||!next.localAvailable||!next.workspaceAccess)clearAgentPair(true);
  if(reviewTarget&&!reviewTargetCurrent(next))clearReview(true);
+ if(retryTarget&&!retryTargetCurrent(next))clearRetry(true);
+ if(!next.serverLifecycleAvailable||!next.workspaceAccess)clearServerLifecycle(true);
  if(marker!==sessionMarker||!next.authenticated||!next.workspaceAccess){
    dom['run-list'].replaceChildren();dom['run-count'].textContent='';dom['run-empty'].textContent='';
    dom['account-name'].textContent='';dom['account-role'].textContent='';dom['server-indicator'].dataset.status='unknown';dom['server-indicator'].setAttribute('aria-label','Server status unknown');
@@ -341,13 +387,13 @@ async function refreshState(showError=true){
  }
 }
 async function refreshServer(){
- if(!freshWorkspace()||framework!=='video'||mode!=='server'||serverReading||document.visibilityState!=='visible')return;
- const epoch=++serverEpoch, marker=sessionMarker;
+ if(!freshWorkspace()||!serverFrameworkAvailable(framework)||mode!=='server'||serverReading||document.visibilityState!=='visible')return;
+ const epoch=++serverEpoch, marker=sessionMarker, requested=framework;
  serverReading=true;serverSnapshot=null;renderWorkspace();
  try{
-   const reply=await transport.call('native_server_runs');
-   if(serverEpoch===epoch&&sessionMarker===marker&&freshWorkspace()&&framework==='video'&&mode==='server'&&document.visibilityState==='visible'){
-      const projection=normalizeServerRuns(reply);
+   const reply=requested==='video'?await transport.call('native_server_runs'):await transport.call('native_server_framework_runs',{pipeline:requested});
+   if(serverEpoch===epoch&&sessionMarker===marker&&freshWorkspace()&&framework===requested&&serverFrameworkAvailable(requested)&&mode==='server'&&document.visibilityState==='visible'){
+      const projection=requested==='video'?normalizeServerRuns(reply):normalizeServerFrameworkRuns(reply,requested);
       if(projection)serverSnapshot=projection;
       else{sessionNeedsRefresh=true;applyState(null);}
    }
@@ -362,7 +408,7 @@ async function refreshServer(){
  }
 }
 async function refreshView(){
- opNotice='';
+ opNotice='';serverLifecycleBlocked=false;
  const confirmed=await refreshState();
  if(confirmed&&mode==='server')await refreshServer();
 }
@@ -425,9 +471,296 @@ async function openCli(){
    // Native command is responsible for authenticated fixed terminal launch.
    // Do not claim an OS window exists merely from command acceptance.
    await refreshState(false);
-   if(state.authenticated)setNotice('Terminal launch requested.');
+   if(state.authenticated)setNotice('Read-only Local SDK terminal launch requested.');
  }catch{await refreshState(false);if(state.authenticated)setNotice('The native SDK terminal could not be opened.');}
  finally{busy=false;renderAuth();renderWorkspace();}
+}
+async function openCliWrite(){
+ if(busy||reading||!freshWorkspace()||!state.localAvailable||!state.cliWriteAvailable||
+    mode!=='local'||framework!=='video'||document.visibilityState!=='visible')return;
+ const marker=sessionMarker,selected=framework;
+ busy=true;setNotice('Confirm temporary Local SDK write access in the native dialog.');
+ let result=null;
+ try{
+   // No renderer approval, credentials, account, path or permission field.
+   // The native OS consent modal and child authentication are authoritative.
+   result=normalizeCliWriteReply(await transport.call('native_cli_write_request'));
+ }catch{/* No alternate launch path or authority fallback. */}
+ finally{
+   if(document.visibilityState!=='visible'){
+      sessionNeedsRefresh=true;applyState(null);
+   }else{
+      const checked=await refreshState(false);
+      if(checked&&state.authenticated&&sessionMarker===marker&&mode==='local'&&framework===selected){
+         if(result==='opened')setNotice('Temporary Local SDK write session opened.');
+         else if(result==='cancelled')setNotice('Local SDK write request cancelled. No write session was opened.');
+         else setNotice('The native Local SDK write session could not be confirmed.');
+      }
+   }
+   busy=false;renderAuth();renderWorkspace();
+ }
+}
+function serverLifecycleReady(){
+ return state.authenticated&&state.workspaceAccess&&state.serverLifecycleAvailable&&mode==='server'&&serverFrameworkAvailable(framework)&&
+   !!serverSnapshot&&serverSnapshot.freshness.stale===false&&!serverLifecycleBlocked;
+}
+function appendServerDeleteReview(side,row){
+ if(!serverLifecycleReady())return;
+ const b=node('button','','Review deletion');b.type='button';b.disabled=busy||reading||serverLifecycleBusy;
+ b.setAttribute('aria-label','Review deletion eligibility for '+row.runId);
+ b.addEventListener('click',()=>openServerDelete(row));side.append(b);
+}
+function serverLifecycleAllowed(){
+ return freshWorkspace()&&state.serverLifecycleAvailable&&mode==='server'&&serverFrameworkAvailable(framework)&&
+   document.visibilityState==='visible'&&serverLifecycleScope?.marker===sessionMarker&&serverLifecycleScope?.pipeline===framework;
+}
+function clearServerLifecycleTimer(){clearTimeout(serverLifecycleTimer);serverLifecycleTimer=null;}
+function scrubServerReview(){
+ clearServerLifecycleTimer();serverLifecycleReview=null;serverLifecycleDeadline=0;
+ dom['server-lifecycle-review'].hidden=true;
+ for(const id of ['server-review-run','server-review-head','server-review-revision','server-review-instance','server-review-consequence','server-confirm-label','server-quote','server-review-expiry'])dom[id].textContent='';
+ dom['server-reviewed-fields'].replaceChildren();dom['server-confirm-check'].checked=false;dom['server-confirm-quote'].value='';
+ dom['server-lifecycle-confirm'].hidden=true;dom['server-lifecycle-confirm'].disabled=true;
+}
+function clearServerLifecycle(close=false){
+ serverLifecycleEpoch++;serverLifecycleScope=null;serverLifecycleBusy=false;scrubServerReview();
+ dom['server-lifecycle-inputs'].hidden=true;dom['server-lifecycle-prepare'].hidden=true;dom['server-input-safe'].checked=false;
+ for(const id of ['server-run-id','server-topic','server-reference','server-brief','server-effort'])dom[id].value='';
+ for(const id of ['server-lifecycle-context','server-lifecycle-status','server-lifecycle-error'])dom[id].textContent='';
+ for(const input of Object.values(serverGenericInputs))input.value='';
+ serverGenericInputs={};dom['server-generic-fields'].replaceChildren();dom['server-generic-fields'].hidden=true;dom['server-video-fields'].hidden=true;
+ if(close&&dom['server-lifecycle-dialog'].open)dom['server-lifecycle-dialog'].close();
+}
+function renderServerIntakeFields(){
+ const format=dom['server-format'].value;
+ const originalOption=dom['server-run-type'].querySelector('[value="original"]');
+ if(originalOption)originalOption.disabled=format==='clip';
+ if(format==='clip')dom['server-run-type'].value='reference';
+ const reference=dom['server-run-type'].value==='reference';
+ dom['server-topic-field'].hidden=reference;dom['server-reference-field'].hidden=!reference;
+ dom['server-effort-field'].hidden=format==='clip';
+ if(format==='clip')dom['server-effort'].value='';
+}
+function selectedServerCreateIntent(){
+ if(!serverLifecycleScope||serverLifecycleScope.action!=='create')return {ok:false,message:'Select a Server framework.'};
+ return buildServerLifecycleIntent({action:'create',pipeline:framework,run:dom['server-run-id'].value.trim(),
+   format:dom['server-format'].value,runType:dom['server-run-type'].value,topic:dom['server-topic'].value,
+   referenceUrl:dom['server-reference'].value,brief:dom['server-brief'].value,effort:dom['server-effort'].value,
+   objective:serverGenericInputs.objective?.value,inputs:Object.fromEntries(Object.entries(serverGenericInputs).filter(([k])=>k!=='objective').map(([k,v])=>[k,v.value]))});
+}
+function renderServerLifecycle(){
+ if(!dom['server-lifecycle-dialog'].open)return;
+ const blocked=serverLifecycleBusy||busy||reading;
+ const intent=selectedServerCreateIntent();
+ const alreadyExists=intent.ok&&serverSnapshot?.runs.some(r=>r.runId===intent.intent.run);
+ dom['server-lifecycle-prepare'].disabled=blocked||!intent.ok||!!alreadyExists||dom['server-input-safe'].checked!==true||!serverLifecycleReady();
+ const current=serverLifecycleReview;
+ const expired=!!current&&serverLifecycleDeadline<=Date.now();
+ const confirm=buildServerLifecycleConfirmation(current,dom['server-confirm-quote'].value,dom['server-confirm-check'].checked===true,dom['server-confirm-check'].checked===true);
+ dom['server-lifecycle-confirm'].hidden=!current;
+ dom['server-lifecycle-confirm'].disabled=blocked||expired||!confirm;
+ dom['server-lifecycle-close'].disabled=blocked;dom['server-lifecycle-cancel'].disabled=blocked;
+}
+function scheduleServerLifecycleExpiry(){
+ clearServerLifecycleTimer();
+ if(!serverLifecycleReview||!dom['server-lifecycle-dialog'].open||document.visibilityState!=='visible')return;
+ const seconds=Math.max(0,Math.ceil((serverLifecycleDeadline-Date.now())/1000));
+ if(seconds===0){
+   if(!serverLifecycleBusy){scrubServerReview();dom['server-lifecycle-status'].textContent='The exact review expired. Close and refresh.';renderServerLifecycle();}
+   return;
+ }
+ dom['server-review-expiry'].textContent=`Review expires in ${Math.floor(seconds/60)}:${String(seconds%60).padStart(2,'0')}`;
+ serverLifecycleTimer=setTimeout(scheduleServerLifecycleExpiry,Math.min(1000,Math.max(1,serverLifecycleDeadline-Date.now())));
+}
+function openServerCreate(){
+ if(busy||reading||!freshWorkspace()||!serverLifecycleReady()||document.visibilityState!=='visible')return;
+ clearServerLifecycle(false);serverLifecycleScope={marker:sessionMarker,pipeline:framework,action:'create'};
+ dom['server-lifecycle-heading'].textContent='Create Server run';
+ dom['server-lifecycle-context'].textContent=CATALOG.find(f=>f.id===framework).label+' · Server';
+ dom['server-lifecycle-status'].textContent='Enter public-safe inputs. Review them before committing anything.';
+ dom['server-lifecycle-inputs'].hidden=false;dom['server-lifecycle-prepare'].hidden=false;
+ dom['server-run-id'].maxLength=framework==='video'?100:64;
+ dom['server-format'].value='short';dom['server-run-type'].value='original';
+ if(framework==='video'){dom['server-video-fields'].hidden=false;renderServerIntakeFields();}
+ else{
+   const spec=serverGenericDefinition(framework),fragment=document.createDocumentFragment();
+   if(!spec){clearServerLifecycle(false);return;}
+   for(const field of [{id:'objective',label:spec.objectiveLabel,type:'textarea',required:true},...spec.inputFields]){
+     const wrapper=node('div'),label=node('label','',field.label+(field.required?'':' (optional)'));
+     const input=node(field.type==='textarea'?'textarea':'input');input.id='server-generic-'+field.id;label.htmlFor=input.id;
+     input.maxLength=12000;input.required=field.required;if(field.type==='textarea')input.rows=3;
+     input.addEventListener('input',renderServerLifecycle);input.addEventListener('change',renderServerLifecycle);serverGenericInputs[field.id]=input;
+     wrapper.append(label,input);fragment.append(wrapper);
+   }
+   dom['server-generic-fields'].replaceChildren(fragment);dom['server-generic-fields'].hidden=false;
+ }
+ dom['server-lifecycle-dialog'].showModal();renderServerLifecycle();dom['server-run-id'].focus();
+}
+async function openServerDelete(row){
+ if(busy||reading||!freshWorkspace()||!serverLifecycleReady()||document.visibilityState!=='visible'||
+    !serverSnapshot.runs.some(r=>r.runId===row.runId))return;
+ const built=buildServerLifecycleIntent({action:'delete',pipeline:framework,run:row.runId});
+ if(!built.ok)return;
+ clearServerLifecycle(false);serverLifecycleScope={marker:sessionMarker,pipeline:framework,action:'delete'};
+ dom['server-lifecycle-heading'].textContent='Review deletion eligibility';
+ dom['server-lifecycle-context'].textContent=CATALOG.find(f=>f.id===framework).label+' · '+row.runId;
+ dom['server-lifecycle-status'].textContent='Checking the selected run and creator eligibility. Nothing has been deleted.';
+ dom['server-lifecycle-dialog'].showModal();await prepareServerLifecycle(built.intent);
+}
+function showServerLifecycleReview(review){
+ serverLifecycleReview=review;serverLifecycleDeadline=Date.now()+review.expiresIn*1000;
+ const r=review.review,i=review.intent;
+ dom['server-lifecycle-heading'].textContent=r.action==='delete'?'Delete reviewed Server run':'Review Server creation';
+ dom['server-lifecycle-status'].textContent=r.action==='delete'?'Native creator eligibility and exact run identity verified.':'Native review of this exact creation intent is ready.';
+ dom['server-lifecycle-review'].hidden=false;
+ dom['server-review-run'].textContent=r.pipeline+'/'+r.run;
+ dom['server-review-head'].textContent=r.expectedHead;
+ dom['server-review-revision'].textContent=r.expectedRevision===0?'New run (revision 0)':String(r.expectedRevision);
+ dom['server-review-instance'].textContent=r.creationInstance??'New instance will be assigned';
+ const fields=[];
+ if(r.action==='create'){
+   if(r.pipeline==='video'){
+     fields.push(['Format',i.format],['Run type',i.reference?'Reference':'Original'],['Topic',i.topic],['YouTube reference',i.reference],['Brief',i.brief],['Route',i.route],['Visual quality',i.visual_quality?.level]);
+   }else{
+     const spec=serverGenericDefinition(r.pipeline);
+     fields.push([spec.objectiveLabel,i.objective],...spec.inputFields.map(f=>[f.label,i.inputs[f.id]]));
+   }
+ }
+ const fragment=document.createDocumentFragment();
+ for(const [label,value] of fields){
+   if(value===undefined||value===null||value==='')continue;
+   const entry=node('div','server-reviewed-field');entry.append(node('p','muted tiny',label),node('p','',value));fragment.append(entry);
+ }
+ dom['server-reviewed-fields'].replaceChildren(fragment);
+ dom['server-review-consequence'].textContent=r.action==='delete'?'This permanently deletes the exact selected canonical run and its managed run-folder assets where supported. No other run or account is selected.':'This creates canonical Server records with the reviewed public-safe inputs. Storage setup is limited to this run. No agent will be assigned or dispatched.';
+ dom['server-confirm-label'].textContent=r.action==='delete'?'I understand this exact run will be deleted.':'I confirm these exact reviewed inputs may be published publicly.';
+ dom['server-quote'].textContent=review.quote;
+ dom['server-confirm-quote'].value='';dom['server-confirm-check'].checked=false;
+ dom['server-lifecycle-confirm'].textContent=r.action==='delete'?'Delete run':'Create run';
+ dom['server-lifecycle-confirm'].className=r.action==='delete'?'danger':'primary';
+ renderServerLifecycle();scheduleServerLifecycleExpiry();dom['server-confirm-quote'].focus();
+}
+async function prepareServerLifecycle(intent=null){
+ if(serverLifecycleBusy||busy||reading||!serverLifecycleAllowed()||!serverLifecycleReady()||!dom['server-lifecycle-dialog'].open)return;
+ if(!intent){
+   const built=selectedServerCreateIntent();
+   if(!built.ok||dom['server-input-safe'].checked!==true||serverSnapshot.runs.some(r=>r.runId===built.intent.run)){
+     dom['server-lifecycle-error'].textContent=built.ok?'Review public-safe inputs and choose a new run ID.':built.message;return;
+   }
+   intent=built.intent;
+ }
+ if(intent.action!==serverLifecycleScope.action||intent.pipeline!==framework)return;
+ const marker=sessionMarker,epoch=serverLifecycleEpoch;
+ serverLifecycleBusy=true;busy=true;
+ dom['server-lifecycle-inputs'].hidden=true;dom['server-lifecycle-prepare'].hidden=true;
+ for(const id of ['server-run-id','server-topic','server-reference','server-brief','server-effort'])dom[id].value='';
+ for(const input of Object.values(serverGenericInputs))input.value='';dom['server-input-safe'].checked=false;
+ dom['server-lifecycle-status'].textContent=intent.action==='delete'?'Checking exact creator eligibility…':'Preparing the exact Server creation review…';
+ dom['server-lifecycle-error'].textContent='';renderServerLifecycle();renderWorkspace();
+ try{
+   const raw=await transport.call('native_server_lifecycle_prepare',intent);
+   if(epoch!==serverLifecycleEpoch||marker!==sessionMarker||!serverLifecycleAllowed()||!dom['server-lifecycle-dialog'].open)return;
+   const reviewed=normalizeServerLifecycleReview(raw,intent);
+   if(reviewed)showServerLifecycleReview(reviewed);
+   else{scrubServerReview();dom['server-lifecycle-status'].textContent='Exact review unavailable. Close and refresh.';}
+ }catch{
+   if(epoch===serverLifecycleEpoch&&marker===sessionMarker){
+     scrubServerReview();dom['server-lifecycle-status'].textContent=intent.action==='delete'?'Deletion eligibility could not be verified. No deletion was requested.':'Creation review unavailable. No creation was requested.';
+   }
+ }finally{
+   busy=false;if(epoch===serverLifecycleEpoch){serverLifecycleBusy=false;renderServerLifecycle();}renderAuth();renderWorkspace();
+ }
+}
+function cancelServerLifecycle(){
+ if(serverLifecycleBusy||busy)return;
+ const review=serverLifecycleReview;
+ // Explicit visible cancellation discards the native local review only;
+ // hidden/session changes instead scrub renderer state and native expiry
+ // remains authoritative. No network or automatic mutation on close.
+ if(review&&serverLifecycleAllowed())void transport.call('native_server_lifecycle_cancel',{reviewId:review.reviewId}).catch(()=>{});
+ clearServerLifecycle(true);
+}
+async function confirmServerLifecycle(){
+ if(serverLifecycleBusy||busy||reading||!serverLifecycleAllowed()||!serverLifecycleReview||serverLifecycleDeadline<=Date.now()||!dom['server-lifecycle-dialog'].open)return;
+ const reviewed=serverLifecycleReview;
+ const choice=dom['server-confirm-check'].checked===true;
+ const request=buildServerLifecycleConfirmation(reviewed,dom['server-confirm-quote'].value,choice,choice);
+ if(!request)return;
+ const marker=sessionMarker,pipeline=framework;
+ busy=true;serverLifecycleBusy=true;clearServerLifecycleTimer();
+ dom['server-lifecycle-status'].textContent='Submitting the exact reviewed operation. No automatic retry.';
+ renderServerLifecycle();renderWorkspace();
+ let receipt=null;
+ try{receipt=normalizeServerLifecycleReceipt(await transport.call('native_server_lifecycle_confirm',request),reviewed);}
+ catch{/* native consumes this review; never issue another confirm */}
+ finally{
+   // Do not retain the reviewed public data or typed phrase once sent.
+   clearServerLifecycle(true);
+   let confirmed=false;
+   if(document.visibilityState==='visible'&&marker===sessionMarker&&mode==='server'&&pipeline===framework){
+     confirmed=await refreshState(false);
+     if(confirmed&&marker===sessionMarker&&mode==='server'&&pipeline===framework)await refreshServer();
+   }
+   const row=serverSnapshot?.runs.find(x=>x.runId===reviewed.review.run);
+   const readback=receipt&&confirmed&&marker===sessionMarker&&mode==='server'&&pipeline===framework&&serverSnapshot?.freshness.stale===false&&
+      (receipt.action==='create'?!!row&&(pipeline!=='video'||row.revision===receipt.revision):!row);
+   if(readback){
+     const text=receipt.action==='create'?(receipt.drivePending?'Server run created. Storage setup pending. No agent dispatched.':'Server run created. No agent dispatched.'):
+        (receipt.drivePending?'Server run deleted. Managed storage cleanup pending.':'Server run deletion verified.');
+     setNotice(text);
+   }else if(confirmed&&marker===sessionMarker&&mode==='server'&&pipeline===framework){
+     serverLifecycleBlocked=true;setNotice('Server operation could not be verified. Refresh before another review.');
+   }
+   busy=false;renderAuth();renderWorkspace();
+ }
+}
+function retryTargetCurrent(candidate=state){
+ if(!retryTarget||!candidate.workspaceAccess||!candidate.localAvailable||!candidate.retryAvailable)return false;
+ const row=candidate.runs.find(r=>r.runId===retryTarget.runId);
+ return !!buildRetryRequest(row,retryTarget,true);
+}
+function clearRetry(close=false){
+ retryEpoch++;retryTarget=null;retryBusy=false;
+ dom['retry-context'].textContent='';dom['retry-attempt'].textContent='';dom['retry-error'].textContent='';
+ dom['retry-confirm'].checked=false;dom['retry-submit'].disabled=true;
+ if(close&&dom['retry-dialog'].open)dom['retry-dialog'].close();
+}
+function retryAllowed(){return freshWorkspace()&&state.localAvailable&&state.retryAvailable&&mode==='local'&&framework==='video'&&document.visibilityState==='visible'&&retryTargetCurrent();}
+function renderRetry(){
+ dom['retry-submit'].disabled=retryBusy||busy||reading||!retryTarget||!retryTargetCurrent()||dom['retry-confirm'].checked!==true;
+ dom['retry-cancel'].disabled=retryBusy||busy;dom['retry-close'].disabled=retryBusy||busy;
+}
+function openRetry(run,action){
+ if(busy||reading||retryBusy||!freshWorkspace()||!state.retryAvailable||!state.localAvailable||mode!=='local'||framework!=='video'||document.visibilityState!=='visible')return;
+ const target=buildRetryTarget(run,action);if(!target)return;
+ clearRetry(false);retryTarget=target;
+ if(!retryAllowed()){clearRetry(false);return;}
+ dom['retry-context'].textContent=target.runId+' · '+GRAPHS[target.graph].find(s=>s.id===target.stageId).label;
+ dom['retry-attempt'].textContent=`Rejected attempt ${target.expectedAttempt} → new attempt ${target.expectedAttempt+1}`;
+ dom['retry-dialog'].showModal();renderRetry();dom['retry-confirm'].focus();
+}
+async function submitRetry(){
+ if(retryBusy||busy||reading||!retryAllowed()||dom['retry-confirm'].checked!==true)return;
+ const row=state.runs.find(r=>r.runId===retryTarget.runId);
+ const request=buildRetryRequest(row,retryTarget,true);if(!request)return;
+ const marker=sessionMarker,epoch=retryEpoch;let receipt=false;
+ busy=true;retryBusy=true;dom['retry-error'].textContent='';renderRetry();renderWorkspace();
+ try{
+   receipt=retryReceiptMatches(await transport.call('local_retry_rejected',request),request);
+ }catch{/* no retry; state readback is authoritative */}
+ finally{
+   const confirmed=document.visibilityState==='visible'&&await refreshState(false);
+   const after=state.runs.find(r=>r.runId===request.runId);
+   const exact=receipt&&confirmed&&marker===sessionMarker&&state.retryAvailable&&retryReadbackMatches(after,request);
+   if(exact){clearRetry(true);setNotice(`Local attempt ${request.expectedAttempt+1} confirmed. Previous evidence retained.`);}
+   else if(epoch===retryEpoch&&marker===sessionMarker&&dom['retry-dialog'].open){
+     // Block a second click, including if native accepted but the receipt
+     // or state readback could not prove it. Open a fresh review to retry.
+     retryTarget=null;dom['retry-confirm'].checked=false;
+     dom['retry-error'].textContent='Retry could not be verified. Close and refresh before another retry.';
+   }else if(confirmed&&marker===sessionMarker)setNotice('Retry could not be verified. Review the current run before retrying.');
+   busy=false;if(epoch===retryEpoch){retryBusy=false;renderRetry();}renderAuth();renderWorkspace();
+ }
 }
 const gateLabel=gate=>({topic:'Topic',storyline:'Storyline',render:'Render',final:'Final review'})[gate]??'Local gate';
 function reviewTargetCurrent(candidate=state){
@@ -807,7 +1140,7 @@ async function deleteRun(){
    if(dom['delete-dialog'].open)dom['delete-error'].textContent='Native workspace did not confirm deletion. No retry was sent.';
  }finally{busy=false;dom['confirm-delete'].disabled=false;dom['cancel-delete'].disabled=false;renderAuth();renderWorkspace();}
 }
-function setMode(next){if(busy||!freshWorkspace()||mode===next)return;mode=next;clearServer();clearMcp(true);clearReview(true);clearAgentPair(true);opNotice='';dom['run-search'].value='';renderWorkspace();if(next==='server'&&framework==='video')void refreshServer();}
+function setMode(next){if(busy||!freshWorkspace()||mode===next)return;mode=next;clearServer();clearMcp(true);clearReview(true);clearAgentPair(true);clearRetry(true);clearServerLifecycle(true);serverLifecycleBlocked=false;opNotice='';dom['run-search'].value='';renderWorkspace();if(next==='server'&&serverFrameworkAvailable(framework))void refreshServer();}
 rebuildFrameworks();
 dom['sign-in'].addEventListener('click',signIn);
 dom['session-resume'].addEventListener('click',()=>sessionAction('resume'));
@@ -817,6 +1150,7 @@ dom['auth-refresh'].addEventListener('click',()=>refreshState());
 dom['auth-sign-out'].addEventListener('click',signOut);
 dom['refresh'].addEventListener('click',refreshView);
 dom['native-cli'].addEventListener('click',openCli);
+dom['native-cli-write'].addEventListener('click',openCliWrite);
 dom['mcp-open'].addEventListener('click',openMcp);
 dom['agent-mcp-open'].addEventListener('click',()=>openAgentPair());
 dom['agent-pair-close'].addEventListener('click',()=>dom['agent-pair-dialog'].close());
@@ -826,6 +1160,22 @@ dom['agent-pair-reject'].addEventListener('click',()=>agentPairDecisionClick(fal
 dom['agent-pair-approve'].addEventListener('click',()=>agentPairDecisionClick(true));
 dom['agent-pair-cancel'].addEventListener('click',()=>{void agentPairRequest('native_agent_mcp_cancel');});
 dom['agent-pair-select'].addEventListener('click',()=>{if(agentPairAllowed()&&dom['agent-pair-command'].value)dom['agent-pair-command'].select();});
+dom['server-lifecycle-prepare'].addEventListener('click',()=>prepareServerLifecycle());
+dom['server-lifecycle-confirm'].addEventListener('click',confirmServerLifecycle);
+dom['server-lifecycle-close'].addEventListener('click',cancelServerLifecycle);
+dom['server-lifecycle-cancel'].addEventListener('click',cancelServerLifecycle);
+dom['server-lifecycle-dialog'].addEventListener('cancel',event=>{event.preventDefault();if(!serverLifecycleBusy&&!busy)cancelServerLifecycle();});
+dom['server-lifecycle-dialog'].addEventListener('close',()=>clearServerLifecycle(false));
+for(const id of ['server-run-id','server-topic','server-reference','server-brief','server-effort','server-input-safe','server-confirm-check','server-confirm-quote']){
+ dom[id].addEventListener('input',renderServerLifecycle);dom[id].addEventListener('change',renderServerLifecycle);
+}
+for(const id of ['server-format','server-run-type'])dom[id].addEventListener('change',()=>{renderServerIntakeFields();renderServerLifecycle();});
+dom['retry-confirm'].addEventListener('change',renderRetry);
+dom['retry-close'].addEventListener('click',()=>{if(!retryBusy&&!busy)dom['retry-dialog'].close();});
+dom['retry-cancel'].addEventListener('click',()=>{if(!retryBusy&&!busy)dom['retry-dialog'].close();});
+dom['retry-dialog'].addEventListener('cancel',event=>{if(retryBusy||busy)event.preventDefault();});
+dom['retry-dialog'].addEventListener('close',()=>clearRetry(false));
+dom['retry-submit'].addEventListener('click',submitRetry);
 dom['review-confirm'].addEventListener('change',updateReviewButtons);
 dom['review-close'].addEventListener('click',()=>{if(!reviewBusy&&!busy)dom['review-dialog'].close();});
 dom['review-cancel'].addEventListener('click',()=>{if(!reviewBusy&&!busy)dom['review-dialog'].close();});
@@ -845,7 +1195,7 @@ dom['sign-out'].addEventListener('click',signOut);
 dom['mode-local'].addEventListener('click',()=>setMode('local'));
 dom['mode-server'].addEventListener('click',()=>setMode('server'));
 dom['run-search'].addEventListener('input',renderRuns);
-dom['create-run'].addEventListener('click',openCreate);
+dom['create-run'].addEventListener('click',()=>{if(mode==='server')openServerCreate();else openCreate();});
 dom['create-form'].addEventListener('submit',createRun);
 dom.format.addEventListener('change',()=>runInputs(true));
 dom['run-type'].addEventListener('change',()=>runInputs(true));
@@ -859,9 +1209,9 @@ document.addEventListener('visibilitychange',()=>{
    foregroundReturn();
  }else{
    firstDisplayRetryQueued=false;
-   clearReview(true);clearAgentPair(true);
+   clearReview(true);clearAgentPair(true);clearRetry(true);clearServerLifecycle(true);
    clearTimeout(pollTimer);pollTimer=null;clearFreshTimer();
-   if(serverReading){clearServer();renderWorkspace();}
+   if(serverReading||(mode==='server'&&isGenericFramework(framework))){clearServer();renderWorkspace();}
    clearMcpTimer();
    if(state.mcpTransport==='windows_pipe')clearMcp(true);
    else if(mcpBusy){mcpEpoch++;mcpBusy=false;mcpView=null;mcpDeadline=0;dom['mcp-command'].value='';dom['mcp-peer'].hidden=true;renderMcp();}

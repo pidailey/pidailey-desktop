@@ -86,6 +86,8 @@ def _run(value):
         result["reviewActions"] = value["review_actions"]
     result["agentActions"] = [{"stageId": item["stage_id"], "agentId": item["agent_id"], "attempt": item["attempt"]}
                               for item in value.get("agent_actions", [])]
+    result["retryActions"] = [{"stageId":item["stage_id"],"expectedAttempt":item["expected_attempt"]}
+                              for item in value.get("retry_actions",[])]
     return result
 
 def dispatch(value):
@@ -153,6 +155,12 @@ def dispatch(value):
     if operation == "create":
         exact(args, ("run_id", "graph", "title", "agents", "run_type"), ("topic", "reference_url"))
         return _run(e.create(**args))
+    if operation == "retry_rejected":
+        exact(args, ("run_id","graph","run_instance","expected_revision","stage_id","expected_attempt","confirmed"))
+        d=e.retry_rejected(**args)
+        return {"scope":"local_only","mode":"local","runId":d["run_id"],"graph":d["graph"],
+                "runInstance":d["run_instance"],"stageId":d["stage_id"],"attempt":d["attempt"],
+                "revision":d["revision"],"status":"assigned","artifactsRetained":True}
     if operation == "delete":
         exact(args, ("run_id", "graph", "run_instance", "expected_revision"))
         d = e.delete(**args)

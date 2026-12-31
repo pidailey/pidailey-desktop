@@ -42,7 +42,7 @@
     <div class="context-line"><span>Workspace</span><span aria-hidden="true">/</span><span id="context-name">Video</span></div>
     <header class="page-heading">
       <div><h1 id="workspace-heading">Video</h1><p id="workspace-subtitle" class="muted">Runs</p></div>
-      <div class="actions"><span id="server-indicator" class="server-indicator" aria-label="Server status unknown"><span class="server-dot" aria-hidden="true"></span>Server</span><button type="button" id="native-cli" hidden class="icon-action" title="Open Pidailey SDK terminal" aria-label="Open Pidailey SDK terminal"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></button><button type="button" id="mcp-open" hidden title="Manage local MCP pairing"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l5-5 5 5M12 2v12M7 17l5 5 5-5M12 10v12"/></svg>MCP</button><button type="button" id="agent-mcp-open" hidden>Agent MCP</button><button type="button" id="refresh">Refresh</button><button type="button" class="primary" id="create-run" disabled>Create run</button></div>
+      <div class="actions"><span id="server-indicator" class="server-indicator" aria-label="Server status unknown"><span class="server-dot" aria-hidden="true"></span>Server</span><button type="button" id="native-cli" hidden class="icon-action" title="Open read-only Local SDK terminal" aria-label="Open read-only Local SDK terminal"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m7 9 3 3-3 3m6 0h4"/></svg></button><button type="button" id="native-cli-write" class="sdk-write-action" hidden title="Request temporary Local SDK write access using native confirmation"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4m-4 4v2"/></svg>Write SDK…</button><button type="button" id="mcp-open" hidden title="Manage local MCP pairing"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l5-5 5 5M12 2v12M7 17l5 5 5-5M12 10v12"/></svg>MCP</button><button type="button" id="agent-mcp-open" hidden>Agent MCP</button><button type="button" id="refresh">Refresh</button><button type="button" class="primary" id="create-run" disabled>Create run</button></div>
     </header>
     <div class="mode-group" role="group" aria-label="Execution mode">
       <button type="button" id="mode-local" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="12" rx="1.5"/><path d="M2 20h20M6 20h12"/></svg>Local</button>
@@ -82,6 +82,47 @@
   <p class="muted tiny">The native workspace checks ownership, run identity and active work again before deletion.</p>
   <p id="delete-error" class="error" aria-live="polite"></p>
   <div class="dialog-foot"><button type="button" id="cancel-delete">Cancel</button><button type="button" id="confirm-delete" class="danger">Delete run</button></div>
+</dialog>
+<dialog id="server-lifecycle-dialog" aria-labelledby="server-lifecycle-heading">
+  <div class="dialog-head"><h2 id="server-lifecycle-heading">Review Server run</h2><button type="button" id="server-lifecycle-close" class="subtle" aria-label="Close Server review">×</button></div>
+  <div class="dialog-scroll">
+    <p id="server-lifecycle-context" class="muted"></p>
+    <p id="server-lifecycle-status" class="notice" role="status" aria-live="polite">Review the selected Server workflow.</p>
+    <div id="server-lifecycle-inputs" class="server-lifecycle-inputs" hidden>
+      <label for="server-run-id">Run ID</label><input id="server-run-id" placeholder="my-run" maxlength="100" autocomplete="off">
+      <div id="server-video-fields" class="server-lifecycle-inputs" hidden>
+        <div class="field-row"><div><label for="server-format">Format</label><select id="server-format"><option value="short">Short</option><option value="video">Long video</option><option value="clip">Clip</option></select></div><div><label for="server-run-type">Run type</label><select id="server-run-type"><option value="original">Original</option><option value="reference">Reference</option></select></div></div>
+        <div id="server-topic-field"><label for="server-topic">Topic</label><input id="server-topic" maxlength="12000" autocomplete="off"></div>
+        <div id="server-reference-field" hidden><label for="server-reference" class="source-label"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="4"/><path d="m10 9 5 3-5 3Z"/></svg>YouTube URL</label><input id="server-reference" type="url" maxlength="2048" autocomplete="off" placeholder="https://www.youtube.com/watch?v=…"></div>
+        <div><label for="server-brief">Brief (optional)</label><textarea id="server-brief" rows="2" maxlength="12000"></textarea></div>
+        <div id="server-effort-field"><label for="server-effort">Visual quality</label><select id="server-effort"><option value="">Workflow default</option><option value="low">Low · focused</option><option value="medium">Medium · balanced</option><option value="high">High · extensive</option></select></div>
+      </div>
+      <div id="server-generic-fields" class="server-lifecycle-inputs" hidden></div>
+      <label class="review-check"><input type="checkbox" id="server-input-safe">I confirm these draft inputs can be sent to the Server for review and are safe to publish publicly. No credentials, private data or restricted material.</label>
+    </div>
+    <section id="server-lifecycle-review" hidden aria-labelledby="server-review-heading">
+      <h3 id="server-review-heading">Exact reviewed intent</h3>
+      <dl class="review-meta"><dt>Run</dt><dd id="server-review-run"></dd><dt>Source head</dt><dd id="server-review-head"></dd><dt>Revision</dt><dd id="server-review-revision"></dd><dt>Run instance</dt><dd id="server-review-instance"></dd></dl>
+      <div id="server-reviewed-fields" class="server-reviewed-fields"></div>
+      <p id="server-review-consequence" class="muted tiny"></p>
+      <label class="review-check"><input type="checkbox" id="server-confirm-check"><span id="server-confirm-label"></span></label>
+      <label for="server-confirm-quote">Type the exact confirmation</label><code id="server-quote" class="server-quote"></code><input id="server-confirm-quote" maxlength="180" autocomplete="off" spellcheck="false">
+      <p id="server-review-expiry" class="muted tiny"></p>
+    </section>
+    <p id="server-lifecycle-error" class="error" role="status" aria-live="polite"></p>
+  </div>
+  <div class="dialog-foot"><button type="button" id="server-lifecycle-cancel">Cancel</button><button type="button" id="server-lifecycle-prepare" class="primary" hidden>Review create</button><button type="button" id="server-lifecycle-confirm" class="primary" hidden disabled>Confirm</button></div>
+</dialog>
+<dialog id="retry-dialog" aria-labelledby="retry-heading">
+  <div class="dialog-head"><h2 id="retry-heading">Retry rejected stage</h2><button type="button" id="retry-close" class="subtle" aria-label="Close retry confirmation">×</button></div>
+  <div class="dialog-scroll">
+    <p id="retry-context"></p>
+    <p id="retry-attempt" class="notice"></p>
+    <p class="muted tiny">The new local attempt starts empty. Previous attempt artifacts and review evidence are retained. Existing assignments remain subject to required gates and a new review. No agent is automatically dispatched, and nothing is published.</p>
+    <label class="review-check"><input type="checkbox" id="retry-confirm">I confirm retrying this exact rejected stage.</label>
+    <p id="retry-error" class="error" role="status" aria-live="polite"></p>
+  </div>
+  <div class="dialog-foot"><button type="button" id="retry-cancel">Cancel</button><button type="button" id="retry-submit" class="primary" disabled>Retry stage</button></div>
 </dialog>
 <dialog id="review-dialog" aria-labelledby="review-heading">
   <div class="dialog-head"><h2 id="review-heading">Local review</h2><button type="button" id="review-close" class="subtle" aria-label="Close review">×</button></div>

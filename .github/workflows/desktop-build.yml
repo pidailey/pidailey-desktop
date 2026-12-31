@@ -156,6 +156,14 @@ jobs:
           test -f local-mcp/tests/test_agent_mode.py
           PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src-tauri/local-runtime:$PWD/local-mcp/src" python3 -B -m unittest discover -s local-mcp/tests -v
 
+      - name: Verify exact bundled Linux writable terminal receiver (disposable local)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          test -f src-tauri/src/sdk_handoff_write_receiver.py
+          test -f tests/sdk-write-linux/test_sdk_write_receiver.py
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src-tauri/local-runtime:$PWD/tests/sdk-write-linux" python3 -B -m unittest discover -s tests/sdk-write-linux -v
+
       - name: Stage verified Windows CPython runtime
         if: runner.os == 'Windows'
         shell: pwsh
@@ -187,6 +195,57 @@ jobs:
         run: |
           $env:PIDAILEY_TEST_WINDOWS_PYTHON=(Resolve-Path 'src-tauri/windows-python/python.exe').Path
           cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET actual_bundled_python_child_handshake -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify test-only Windows MCP named-pipe companion
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $python=(Resolve-Path 'src-tauri/windows-python/python.exe').Path
+          $fixture=(Resolve-Path 'local-mcp/tests/test_windows_pipe_candidate.py').Path
+          # Existing bundle stage already checked the archive and every
+          # source-pinned member. Direct process inherits no CI credentials.
+          $start=[System.Diagnostics.ProcessStartInfo]::new()
+          $start.FileName=$python
+          $start.WorkingDirectory=(Split-Path -Parent $python)
+          $start.UseShellExecute=$false
+          $start.Environment.Clear()
+          $win=[Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
+          if ([string]::IsNullOrWhiteSpace($win)) { throw 'OS Windows directory unavailable' }
+          $start.Environment['SystemRoot']=$win
+          $start.Environment['WINDIR']=$win
+          $start.ArgumentList.Add('-I')
+          $start.ArgumentList.Add('-B')
+          $start.ArgumentList.Add($fixture)
+          $process=[System.Diagnostics.Process]::Start($start)
+          if (-not $process.WaitForExit(30000)) { $process.Kill(); $process.WaitForExit(); throw 'Windows MCP pure fixture timeout' }
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+          # Native ignored subprocess test independently verifies the exact
+          # bundled interpreter closure and uses env_clear for the child.
+          $env:PIDAILEY_WIN_MCP_TEST_PYTHON=$python
+          $mcpTest='desktop_mcp_windows::windows_actual_python_companion_both_modes'
+          $tests=@(cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET -- --list)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($tests | Where-Object { $_ -ceq "${mcpTest}: test" }).Count -ne 1) { throw 'Exact native Windows MCP fixture missing' }
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET desktop_mcp_windows::windows_actual_python_companion_both_modes -- --ignored --exact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify inactive Windows v2 bundled write child hello (no grant)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -I -B tests/sdk-write-windows/verify_staged_python.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s tests/sdk-write-windows -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PIDAILEY_TEST_WINDOWS_PYTHON=(Resolve-Path 'src-tauri/windows-python/python.exe').Path
+          $testName='sdk_handoff::windows_handoff::write_path::tests::actual_bundled_windows_write_child_hello'
+          $tests=@(cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET -- --list)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@($tests | Where-Object { $_ -ceq "${testName}: test" }).Count -ne 1) { throw "Exact ignored Windows v2 hello test missing" }
+          python -I -B tests/sdk-write-windows/verify_staged_python.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET $testName -- --ignored --exact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build native installer

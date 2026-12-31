@@ -55,6 +55,7 @@ jobs:
       - name: Verify offline installed app window and graceful exit
         env:
           LAUNCH_MODE: ${{ inputs.launch_mode }}
+          EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
         shell: bash
         run: |
           mapfile -t packages < <(find "$RUNNER_TEMP/pidailey-verified-linux" -maxdepth 1 -type f -name '*.deb')

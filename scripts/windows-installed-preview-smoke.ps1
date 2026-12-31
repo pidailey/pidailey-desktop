@@ -129,6 +129,20 @@ try {
     $appExe=Join-Path $installDir 'pidailey-desktop.exe'
     $uninstallExe=Join-Path $installDir 'uninstall.exe'
     Require ((Test-Path -LiteralPath $appExe -PathType Leaf) -and (Test-Path -LiteralPath $uninstallExe -PathType Leaf)) 'Exact installed executable/uninstaller missing'
+    # Verify installed resource bytes from the exact matching source commit;
+    # no user-selected interpreter or provider connection. Only then run the
+    # fixed isolated stdlib smoke under the disposable blocked-network SID.
+    Require ($env:GITHUB_SHA -cmatch '^[0-9a-f]{40}$' -and $env:GITHUB_SHA -ceq $env:EXPECTED_SHA) 'Installed resource pins require matching source commit'
+    $sourceHead = (git -C (Split-Path -Parent $PSScriptRoot) rev-parse HEAD)
+    Require ($LASTEXITCODE -eq 0 -and $sourceHead -ceq $env:EXPECTED_SHA) 'Resource pin checkout mismatch'
+    $resourceVerifier = Join-Path $PSScriptRoot 'verify-bundled-resources.py'
+    & python -B $resourceVerifier --platform windows --resource-root $installDir
+    Require ($LASTEXITCODE -eq 0) 'Installed Tauri resource closure mismatch'
+    $python = Join-Path $installDir 'windows-python\python.exe'
+    $testCode = '"import sys,sqlite3,ctypes; assert sys.version_info[:3]==(3,13,17); assert sys.flags.isolated and sys.flags.no_site; assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,); assert ctypes.sizeof(ctypes.c_void_p)==8"'
+    $runtimeTest=RunOwned $python @('-I','-B','-c',$testCode) 30
+    Require ($runtimeTest.ExitCode -eq 0) 'Installed Python runtime smoke failed'
+    Write-Host 'Installed exact Windows resource closure and offline embedded Python stdlib SQLite/ctypes verified'
     $profile=@(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
     Require ($profile.Count -eq 1 -and !$profile[0].Special) 'Disposable local profile not created'
     $app=RunOwned $appExe @('--local-workspace-preview') 0

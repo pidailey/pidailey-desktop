@@ -110,7 +110,7 @@ fn windows_directory()->Result<PathBuf,&'static str>{
 
 fn invoke(python:&Path,resource:&Path,workspace:&Path,principal:&Value,operation:&str,args:Value)->Result<Value,&'static str>{
     let input=json!({"schema":1,"workspace":workspace,"principal":principal,"operation":operation,"args":args});
-    let timeout=if matches!(operation,"review_details"|"approve_gate"|"review_stage"){REVIEW_WAIT}else{WAIT};
+    let timeout=if matches!(operation,"review_details"|"approve_gate"|"review_stage" | "retry_rejected"){REVIEW_WAIT}else{WAIT};
     invoke_fixed(python,resource,WorkerEntry::Human,input,timeout)
 }
 fn invoke_fixed(python:&Path,resource:&Path,entry:WorkerEntry,input:Value,timeout:Duration)->Result<Value,&'static str>{
@@ -141,7 +141,7 @@ fn invoke_fixed(python:&Path,resource:&Path,entry:WorkerEntry,input:Value,timeou
     envelope.get("result").cloned().ok_or(ERROR)
 }
 pub fn call(app:&AppHandle,principal:&Value,operation:&str,args:Value)->Result<Value,&'static str>{
-    if !matches!(operation,"initialize"|"list_definitions"|"list_runs"|"status"|"create"|"delete"|"review_details"|"approve_gate"|"review_stage"){return Err(ERROR);}
+    if !matches!(operation,"initialize"|"list_definitions"|"list_runs"|"status"|"create"|"delete"|"review_details"|"approve_gate"|"review_stage" | "retry_rejected"){return Err(ERROR);}
     let python=verified_python(app)?;
     let entry=app.path().resolve("local-runtime/runtime_entry.py",BaseDirectory::Resource).map_err(|_|ERROR)?;
     let resource=entry.parent().ok_or(ERROR)?;

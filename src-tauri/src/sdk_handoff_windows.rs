@@ -31,6 +31,13 @@ const MAX_RESPONSE: usize = 64 * 1024;
 const GRANT_TTL: Duration = Duration::from_secs(45);
 const SESSION_TTL: Duration = Duration::from_secs(900);
 const RECEIVER: &str = include_str!("sdk_handoff_receiver.py");
+const WRITE_RECEIVER:&str=include_str!("sdk_handoff_write_windows_receiver.py");
+#[derive(Clone,Copy)]
+enum ReceiverFlavor{Read,Write}
+impl ReceiverFlavor{
+    fn source(self)->&'static str{match self{Self::Read=>RECEIVER,Self::Write=>WRITE_RECEIVER}}
+    fn marker(self)->&'static str{match self{Self::Read=>"--desktop-handoff-windows-bootstrap",Self::Write=>"--desktop-handoff-windows-write-bootstrap-v2"}}
+}
 
 #[repr(C)]
 struct SecurityAttributes { length: u32, descriptor: *mut c_void, inherit: Bool }
@@ -174,13 +181,13 @@ fn quote_arg(out:&mut Vec<u16>, value:&OsStr)->io::Result<()> {
     }
     out.extend(std::iter::repeat_n(92,2*slash));out.push(34);Ok(())
 }
-fn command_line(python:&Path, bootstrap:&OwnedHandle)->io::Result<Vec<u16>> {
+fn command_line(python:&Path, bootstrap:&OwnedHandle,flavor:ReceiverFlavor)->io::Result<Vec<u16>> {
     // Only public compiled receiver text and local bootstrap descriptor
     // metadata; the actual authenticated data endpoints are never passed
     // via argv or inherited globally.
     let boot_value=(raw(bootstrap) as usize).to_string();
     let parent_pid=unsafe{GetCurrentProcessId()}.to_string();let parent_time=parent_created()?.to_string();
-    let args=[python.as_os_str(),OsStr::new("-I"),OsStr::new("-B"),OsStr::new("-c"),OsStr::new(RECEIVER),OsStr::new("--desktop-handoff-windows-bootstrap"),OsStr::new(&boot_value),OsStr::new(&parent_pid),OsStr::new(&parent_time)];
+    let args=[python.as_os_str(),OsStr::new("-I"),OsStr::new("-B"),OsStr::new("-c"),OsStr::new(flavor.source()),OsStr::new(flavor.marker()),OsStr::new(&boot_value),OsStr::new(&parent_pid),OsStr::new(&parent_time)];
     let mut out=Vec::new();
     for (i,arg) in args.iter().enumerate(){if i>0{out.push(32)}quote_arg(&mut out,arg)?;}
     out.push(0);
@@ -242,11 +249,14 @@ impl PreparedChild {
     }
 }
 fn create_child(python:&Path,read:OwnedHandle,write:OwnedHandle)->io::Result<PreparedChild>{
+    create_child_for(python,read,write,ReceiverFlavor::Read)
+}
+fn create_child_for(python:&Path,read:OwnedHandle,write:OwnedHandle,flavor:ReceiverFlavor)->io::Result<PreparedChild>{
     let application=wide_path(python)?;
     let cwd=wide_path(python.parent().ok_or_else(unavailable)?)?;
     let (boot_read,boot_write)=make_pipe()?;
     let boot_value=raw(&boot_read) as usize;
-    let mut command=command_line(python,&boot_read)?;
+    let mut command=command_line(python,&boot_read,flavor)?;
     let mut env=env_block()?;
     let mut handles=[raw(&boot_read)];
     // Only this metadata-only read endpoint is inheritable at any moment.
@@ -322,22 +332,30 @@ impl Request {
 struct Channel{read:OwnedHandle,write:OwnedHandle,buffer:Vec<u8>}
 impl Channel {
     fn frame(&mut self,child:&Child,deadline:Instant)->io::Result<Request>{
+        self.frame_as(child,deadline,MAX_REQUEST,||true)
+    }
+    fn frame_as<T:serde::de::DeserializeOwned>(&mut self,child:&Child,deadline:Instant,limit:usize,active:impl Fn()->bool)->io::Result<T>{
+        if limit==0||limit>8192{return Err(failed())}
         loop {
+            if !active()||Instant::now()>=deadline||unsafe{WaitForSingleObject(raw(&child.process),0)}!=WAIT_TIMEOUT{return Err(failed())}
             if let Some(end)=self.buffer.iter().position(|b|*b==b'\n'){
-                if end+1>MAX_REQUEST{return Err(failed())}
+                if end+1>limit{return Err(failed())}
                 let line:Vec<_>=self.buffer.drain(..=end).collect();return serde_json::from_slice(&line).map_err(|_|failed())
             }
-            if self.buffer.len()>=MAX_REQUEST||Instant::now()>=deadline||unsafe{WaitForSingleObject(raw(&child.process),0)}!=WAIT_TIMEOUT{return Err(failed())}
+            if self.buffer.len()>=limit||Instant::now()>=deadline||unsafe{WaitForSingleObject(raw(&child.process),0)}!=WAIT_TIMEOUT{return Err(failed())}
             let mut available=0u32;
             if unsafe{PeekNamedPipe(raw(&self.read),ptr::null_mut(),0,ptr::null_mut(),&mut available,ptr::null_mut())}==0{return Err(failed())}
             if available==0{std::thread::sleep(Duration::from_millis(20));continue}
-            let mut chunk=[0u8;MAX_REQUEST];let amount=available.min((MAX_REQUEST-self.buffer.len()) as u32);let mut actual=0;
+            let mut chunk=[0u8;8192];let amount=available.min((limit-self.buffer.len()) as u32);let mut actual=0;
             if unsafe{ReadFile(raw(&self.read),chunk.as_mut_ptr().cast(),amount,&mut actual,ptr::null_mut())}==0||actual==0||actual>amount{return Err(failed())}
             self.buffer.extend_from_slice(&chunk[..actual as usize]);
         }
     }
     fn reply(&self,seq:u32,data:Value,watch:&Watchdog,deadline:Instant)->io::Result<()> {
-        let mut bytes=serde_json::to_vec(&json!({"v":1,"seq":seq,"ok":true,"data":data})).map_err(|_|failed())?;bytes.push(b'\n');
+        self.reply_version(1,seq,data,watch,deadline)
+    }
+    fn reply_version(&self,v:u8,seq:u32,data:Value,watch:&Watchdog,deadline:Instant)->io::Result<()> {
+        let mut bytes=serde_json::to_vec(&json!({"v":v,"seq":seq,"ok":true,"data":data})).map_err(|_|failed())?;bytes.push(b'\n');
         if bytes.len()>MAX_RESPONSE||Instant::now()>=deadline{return Err(failed())}
         watch.deadline(deadline.min(Instant::now()+Duration::from_secs(10)))?;
         let mut total=0;
@@ -406,6 +424,17 @@ pub(super) fn open<P:LocalSdkProvider>(verified_python:&Path,provider:P)->io::Re
         if result.is_err(){let _=tx.try_send(Err(failed()));}
     }).map_err(|_|unavailable())?;
     rx.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_|Err(unavailable()))
+}
+
+/// Future separately consented v2 Windows transport. Not exposed to any
+/// current native UI or browser command; Windows write availability remains false.
+#[allow(dead_code)]
+pub(super) fn open_write<P:crate::sdk_handoff_write::LocalWriteProvider>(python:&Path,grant:crate::sdk_handoff_write::ConfirmedWriteGrant,provider:P)->io::Result<()>{
+    write_path::open(python,grant,provider)
+}
+mod write_path {
+    use super::*;
+    include!("sdk_handoff_write_windows_transport.rs");
 }
 
 #[cfg(test)]

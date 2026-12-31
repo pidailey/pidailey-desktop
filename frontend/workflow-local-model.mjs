@@ -177,6 +177,22 @@ const rawGraphs = {
   ]
 };
 export const CATALOG = Object.freeze(rawCatalog.map(x=>Object.freeze(x)));
+const genericFrameworks=Object.freeze(CATALOG.filter(x=>x.id!=='video').map(x=>x.id));
+const serverGenericSpecs={"builder":{"objectiveLabel":"Pipeline specification","inputFields":[{"id":"brief","label":"Use case","required":true,"type":"textarea"},{"id":"constraints","label":"Success criteria","required":true,"type":"textarea"}]},"software":{"objectiveLabel":"Engineering change","inputFields":[{"id":"brief","label":"Repository and scope","required":true,"type":"textarea"},{"id":"constraints","label":"Acceptance criteria","required":true,"type":"textarea"}]},"research":{"objectiveLabel":"Research question","inputFields":[{"id":"brief","label":"Question","required":true,"type":"textarea"},{"id":"constraints","label":"Source restrictions","required":true,"type":"textarea"}]},"projects":{"objectiveLabel":"Project goal","inputFields":[{"id":"brief","label":"Project scope","required":true,"type":"textarea"},{"id":"constraints","label":"Deadline and constraints","required":true,"type":"textarea"}]},"orchestration":{"objectiveLabel":"Orchestration goal","inputFields":[{"id":"brief","label":"Task objective","required":true,"type":"textarea"},{"id":"constraints","label":"Provider and permission constraints","required":true,"type":"textarea"}]},"data-analysis":{"objectiveLabel":"Analysis question","inputFields":[{"id":"brief","label":"Dataset reference","required":true,"type":"textarea"},{"id":"constraints","label":"Analysis requirements","required":true,"type":"textarea"}]},"security":{"objectiveLabel":"Authorized defensive audit","inputFields":[{"id":"brief","label":"Authorized assets and boundaries","required":true,"type":"textarea"},{"id":"constraints","label":"Authorization evidence and constraints","required":true,"type":"textarea"}]},"design":{"objectiveLabel":"Design brief","inputFields":[{"id":"brief","label":"Product and audience","required":true,"type":"textarea"},{"id":"constraints","label":"Constraints and design system","required":true,"type":"textarea"}]},"marketing":{"objectiveLabel":"Campaign goal","inputFields":[{"id":"brief","label":"Audience and brand brief","required":true,"type":"textarea"},{"id":"constraints","label":"Budget and restrictions","required":true,"type":"textarea"}]},"documents":{"objectiveLabel":"Document purpose","inputFields":[{"id":"brief","label":"Audience and format","required":true,"type":"textarea"},{"id":"constraints","label":"Source material and requirements","required":true,"type":"textarea"}]},"game-development":{"objectiveLabel":"Game feature","inputFields":[{"id":"brief","label":"Repository and feature","required":true,"type":"textarea"},{"id":"constraints","label":"Platform and performance goals","required":true,"type":"textarea"}]},"support":{"objectiveLabel":"Support case","inputFields":[{"id":"brief","label":"Issue and context","required":true,"type":"textarea"},{"id":"constraints","label":"Customer communication constraints","required":true,"type":"textarea"}]},"audio":{"objectiveLabel":"Audio production brief","inputFields":[{"id":"brief","label":"Format and creative brief","required":true,"type":"textarea"},{"id":"constraints","label":"Authorized source material","required":true,"type":"textarea"}]},"education":{"objectiveLabel":"Learning objective","inputFields":[{"id":"brief","label":"Learner group","required":true,"type":"textarea"},{"id":"constraints","label":"Learning standards and accessibility","required":true,"type":"textarea"}]},"e-commerce":{"objectiveLabel":"Commerce goal","inputFields":[{"id":"brief","label":"Store and objective","required":true,"type":"textarea"},{"id":"constraints","label":"Data, privacy and operating constraints","required":true,"type":"textarea"},{"id":"shopify-store","label":"Shopify store reference (public-safe; optional)","required":false,"type":"text"}]}};
+export function serverGenericDefinition(pipeline){const spec=isGenericFramework(pipeline)?serverGenericSpecs[pipeline]:null;return spec?{objectiveLabel:spec.objectiveLabel,inputFields:spec.inputFields.map(f=>({...f}))}:null;}
+export function isGenericFramework(id){return genericFrameworks.includes(id);}
+export function normalizeServerFrameworkRuns(raw,pipeline){
+ if(!isGenericFramework(pipeline)||!raw||raw.schema!==1||raw.mode!=='server'||raw.pipeline!==pipeline||raw.detail_available!==false||
+    !Array.isArray(raw.runs)||raw.runs.length>100||raw.freshness?.stale!==false)return null;
+ const observedAt=raw.freshness.observed_at;
+ if(typeof observedAt!=='string'||observedAt.length>32||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.test(observedAt)||!Number.isFinite(Date.parse(observedAt)))return null;
+ const seen=new Set(),runs=[];
+ for(const r of raw.runs){
+   if(!r||typeof r.run_id!=='string'||!/^[a-z0-9][a-z0-9-]{0,63}$/.test(r.run_id)||['constructor','prototype'].includes(r.run_id)||seen.has(r.run_id))return null;
+   seen.add(r.run_id);runs.push({runId:r.run_id});
+ }
+ return {pipeline,runs,freshness:{observedAt,stale:false},detailAvailable:false};
+}
 export const GRAPHS = Object.freeze(Object.fromEntries(Object.entries(rawGraphs).map(([key,value])=>[key,Object.freeze(value.map(x=>Object.freeze(x)))])));
 export const AGENTS = Object.freeze(['chatgpt','gemini','claude','muse']);
 export const AGENT_LABELS = Object.freeze({chatgpt:'ChatGPT',gemini:'Gemini',claude:'Claude',muse:'Muse'});
@@ -249,11 +265,11 @@ export function pendingPairing(raw) {
  return code&&expiresIn?{code,expiresIn}:null;
 }
 export function unavailableState(){
- return {connected:false,authenticated:false,workspaceAccess:false,authPending:false,pairing:null,savedSessionAvailable:false,sessionRemembered:false,sessionVaultAvailable:false,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,localReason:'The native workspace connection is unavailable. Reopen Pidailey or refresh.',serverStatus:'unknown',serverRuns:null,runs:[]};
+ return {connected:false,authenticated:false,workspaceAccess:false,authPending:false,pairing:null,savedSessionAvailable:false,sessionRemembered:false,sessionVaultAvailable:false,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,cliWriteAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,retryAvailable:false,localReason:'The native workspace connection is unavailable. Reopen Pidailey or refresh.',serverStatus:'unknown',serverFrameworkListAvailable:false,serverLifecycleAvailable:false,serverRuns:null,runs:[]};
 }
 export function normalizeState(raw) {
   if(!raw||typeof raw!=='object'||typeof raw.authenticated!=='boolean')return unavailableState();
-  if(raw.authenticated!==true)return {connected:true,authenticated:false,workspaceAccess:false,authPending:raw.authPending===true,pairing:raw.authPending===true?pendingPairing(raw):null,savedSessionAvailable:raw.authPending!==true&&raw.savedSessionAvailable===true,sessionRemembered:false,sessionVaultAvailable:false,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,localReason:'Sign in to access your local workspace.',serverStatus:'unknown',serverRuns:null,runs:[]};
+  if(raw.authenticated!==true)return {connected:true,authenticated:false,workspaceAccess:false,authPending:raw.authPending===true,pairing:raw.authPending===true?pendingPairing(raw):null,savedSessionAvailable:raw.authPending!==true&&raw.savedSessionAvailable===true,sessionRemembered:false,sessionVaultAvailable:false,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,cliWriteAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,retryAvailable:false,localReason:'Sign in to access your local workspace.',serverStatus:'unknown',serverFrameworkListAvailable:false,serverLifecycleAvailable:false,serverRuns:null,runs:[]};
   const displayName=cleanText(raw.account?.displayName,254);
   const role=cleanText(raw.account?.role,40);
   const status=raw.account?.status;
@@ -262,19 +278,18 @@ export function normalizeState(raw) {
   if(!displayName||!role||!['approved','pending'].includes(status)||sessionGeneration===null||freshForSeconds===null||typeof raw.workspaceAccess!=='boolean')return unavailableState();
   const workspaceAccess=raw.workspaceAccess===true&&status==='approved'&&['Full access','Read only'].includes(role);
   const account={displayName,role,status};
-  const common={connected:true,authenticated:true,workspaceAccess,authPending:false,pairing:null,savedSessionAvailable:false,sessionVaultAvailable:raw.sessionVaultAvailable===true,sessionRemembered:raw.sessionVaultAvailable===true&&raw.sessionRemembered===true,sessionGeneration,freshForSeconds,account};
-  if(!workspaceAccess)return {...common,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,localReason:'Workflow access is not available for this account.',serverStatus:'unknown',serverRuns:null,runs:[]};
+  const common={connected:true,authenticated:true,workspaceAccess,serverFrameworkListAvailable:workspaceAccess&&raw.serverFrameworkListAvailable===true,serverLifecycleAvailable:workspaceAccess&&role==='Full access'&&raw.serverLifecycleAvailable===true,authPending:false,pairing:null,savedSessionAvailable:false,sessionVaultAvailable:raw.sessionVaultAvailable===true,sessionRemembered:raw.sessionVaultAvailable===true&&raw.sessionRemembered===true,sessionGeneration,freshForSeconds,account};
+  if(!workspaceAccess)return {...common,localAvailable:false,canCreate:false,cliAvailable:false,cliWriteAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,retryAvailable:false,localReason:'Workflow access is not available for this account.',serverStatus:'unknown',serverFrameworkListAvailable:false,serverLifecycleAvailable:false,serverRuns:null,runs:[]};
   const full=role==='Full access';
   // Older verified Linux bridge only supplied the capability booleans.
   // Windows never inherits that compatibility route: it requires its own
   // exact transport projection and explicit native capability.
   const mcpTransport=raw.mcpTransport===undefined?(raw.mcpAvailable===true||raw.agentMcpAvailable===true?'unix_socket':null):
      ['unix_socket','windows_pipe'].includes(raw.mcpTransport)?raw.mcpTransport:null;
-
   const localAvailable=raw.localAvailable===true;
   const serverStatus=['online','offline','unknown'].includes(raw.serverStatus)?raw.serverStatus:'unknown';
   const knownReasons=['Local execution is unavailable on this OS until its workspace isolation is verified.','The private local runtime or workspace is unavailable.'];
-  const noLocal={...common,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,localReason:knownReasons.includes(raw.localReason)?raw.localReason:'Local execution is not available for this session.',serverStatus,serverRuns:null,runs:[]};
+  const noLocal={...common,localAvailable:false,canCreate:false,cliAvailable:false,cliWriteAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,retryAvailable:false,localReason:knownReasons.includes(raw.localReason)?raw.localReason:'Local execution is not available for this session.',serverStatus,serverRuns:null,runs:[]};
   const invalidLocal={...noLocal,localReason:'The local run data could not be verified.'};
   const seen=new Set(),runs=[];
   if(!localAvailable)return noLocal;
@@ -289,9 +304,12 @@ export function normalizeState(raw) {
     if(!validInstance||!validRevision)return invalidLocal;
     const reviewActions=full&&item.canReview===true?normalizeReviewActions(item.reviewActions,item.graph):[];
     const agentActions=full&&mcpTransport!==null&&raw.agentMcpAvailable===true?normalizeAgentActions(item.agentActions,item.graph):[];
-    runs.push({runId:item.runId,graph:item.graph,runType:item.runType,title:item.title,status:item.status,runInstance:item.runInstance,revision:item.revision,canDelete:full&&item.canDelete===true,reviewActions,agentActions});
+    const retryProjection=full&&raw.retryAvailable===true?normalizeRetryActions(item.retryActions,item.graph):null;
+    const retryActions=retryProjection??[];
+    const stageStates=Object.hasOwn(item,'stages')?normalizeRetryStageStates(item.stages,item.graph):null;
+    runs.push({runId:item.runId,graph:item.graph,runType:item.runType,title:item.title,status:item.status,runInstance:item.runInstance,revision:item.revision,canDelete:full&&item.canDelete===true,reviewActions,agentActions,retryActions,retryProjectionValid:retryProjection!==null,stageStates,hasStageStates:Object.hasOwn(item,'stages')});
   }
-  return {...common,localAvailable:true,canCreate:full&&raw.canCreate===true,cliAvailable:raw.cliAvailable===true,mcpAvailable:mcpTransport!==null&&raw.mcpAvailable===true,agentMcpAvailable:full&&mcpTransport!==null&&raw.agentMcpAvailable===true,mcpTransport,localReason:'',serverStatus,serverRuns:null,runs};
+  return {...common,localAvailable:true,canCreate:full&&raw.canCreate===true,cliAvailable:raw.cliAvailable===true,cliWriteAvailable:full&&raw.cliWriteAvailable===true,mcpAvailable:mcpTransport!==null&&raw.mcpAvailable===true,agentMcpAvailable:full&&mcpTransport!==null&&raw.agentMcpAvailable===true,mcpTransport,retryAvailable:full&&raw.retryAvailable===true,localReason:'',serverStatus,serverRuns:null,runs};
 }
 export function buildDeleteRequest(run){
  if(!run?.canDelete||typeof run.runId!=='string'||!localId.test(run.runId)||!Object.hasOwn(GRAPHS,run.graph)||typeof run.runInstance!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(run.runInstance)||!Number.isSafeInteger(run.revision)||run.revision<1)return null;
@@ -485,7 +503,137 @@ export function buildAgentPairDecision(view,approve){
  if(view.phase==='approvePeer'&&!view.decisionPending&&view.peer&&/^[a-f0-9]{32}$/.test(view.attemptId??''))return {command:'native_agent_mcp_decide',request:{attemptId:view.attemptId,approve}};
  return null;
 }
-const COMMANDS = Object.freeze(['local_workspace_state','native_login','native_logout','local_create_run','local_delete_run','native_cli','native_server_runs','native_mcp_start','native_mcp_status','native_mcp_decide','native_mcp_cancel','native_session_resume','native_session_remember','native_session_forget','local_review_details','local_approve_gate','local_review_stage','native_agent_mcp_prepare','native_agent_mcp_confirm','native_agent_mcp_status','native_agent_mcp_decide','native_agent_mcp_cancel']);
+function normalizeRetryActions(raw,graph){
+ if(!Array.isArray(raw)||raw.length>GRAPHS[graph].length)return null;
+ const seen=new Set(),actions=[];
+ for(const a of raw){
+   if(!a||!GRAPHS[graph].some(s=>s.id===a.stageId)||seen.has(a.stageId)||
+      !Number.isSafeInteger(a.expectedAttempt)||a.expectedAttempt<1||a.expectedAttempt>=8)return null;
+   seen.add(a.stageId);actions.push({stageId:a.stageId,expectedAttempt:a.expectedAttempt});
+ }
+ return actions;
+}
+function normalizeRetryStageStates(raw,graph){
+ if(!Array.isArray(raw)||raw.length!==GRAPHS[graph].length)return null;
+ const seen=new Set(),stages=[];
+ for(const s of raw){
+   if(!s||!GRAPHS[graph].some(g=>g.id===s.id)||seen.has(s.id)||
+      !['assigned','claimed','in_progress','awaiting_review','approved_local','rejected_local'].includes(s.state)||
+      !Number.isSafeInteger(s.attempt)||s.attempt<1||s.attempt>8)return null;
+   seen.add(s.id);stages.push({id:s.id,state:s.state,attempt:s.attempt});
+ }
+ return stages;
+}
+export function buildRetryTarget(run,action){
+ if(!run||!action||!run.retryProjectionValid||typeof run.runId!=='string'||!localId.test(run.runId)||
+    !Object.hasOwn(GRAPHS,run.graph)||typeof run.runInstance!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(run.runInstance)||
+    !Number.isSafeInteger(run.revision)||run.revision<1||run.revision>=Number.MAX_SAFE_INTEGER||
+    !run.retryActions?.some(a=>a.stageId===action.stageId&&a.expectedAttempt===action.expectedAttempt))return null;
+ if(run.hasStageStates&&!run.stageStates?.some(s=>s.id===action.stageId&&s.state==='rejected_local'&&s.attempt===action.expectedAttempt))return null;
+ return {runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:run.revision,stageId:action.stageId,expectedAttempt:action.expectedAttempt};
+}
+export function buildRetryRequest(run,target,confirmed){
+ if(confirmed!==true||!target)return null;
+ const current=buildRetryTarget(run,{stageId:target.stageId,expectedAttempt:target.expectedAttempt});
+ if(!current||Object.entries(current).some(([k,v])=>target[k]!==v))return null;
+ return {...current,confirmed:true};
+}
+export function retryReceiptMatches(raw,target){
+ return !!target&&raw?.scope==='local_only'&&raw.mode==='local'&&raw.runId===target.runId&&raw.graph===target.graph&&
+   raw.runInstance===target.runInstance&&raw.stageId===target.stageId&&raw.revision===target.expectedRevision+1&&
+   raw.attempt===target.expectedAttempt+1&&raw.status==='assigned'&&raw.artifactsRetained===true;
+}
+export function retryReadbackMatches(run,target){
+ if(!run||!target||run.runId!==target.runId||run.graph!==target.graph||run.runInstance!==target.runInstance||
+    run.revision!==target.expectedRevision+1||!run.retryProjectionValid||run.retryActions.some(a=>a.stageId===target.stageId))return false;
+ return !run.hasStageStates||!!run.stageStates?.some(s=>s.id===target.stageId&&s.state==='assigned'&&s.attempt===target.expectedAttempt+1);
+}
+export function normalizeCliWriteReply(raw){
+ if(!raw||raw.scope!=='local_write'||typeof raw.opened!=='boolean')return null;
+ if(raw.opened===true&&raw.cancelled!==true)return 'opened';
+ if(raw.opened===false&&raw.cancelled===true)return 'cancelled';
+ return null;
+}
+const safeServerId=(pipeline,run)=>typeof run==='string'&&!['constructor','prototype','__proto__'].includes(run)&&
+  (pipeline==='video'?/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(run)&&!run.startsWith('draft-'):isGenericFramework(pipeline)&&/^[a-z0-9][a-z0-9-]{0,63}$/.test(run));
+function serverText(value,max,required=true){
+ if(typeof value!=='string')return null;
+ const trimmed=value.trim().replace(/\r\n/g,'\n');
+ if((required&&!trimmed)||new TextEncoder().encode(trimmed).length>max||/[\x00-\x08\x0b-\x1f\x7f]/.test(trimmed))return null;
+ return trimmed;
+}
+function canonicalReference(value){
+ const trimmed=typeof value==='string'?value.trim():'';
+ if(!isYouTubeReference(trimmed))return null;
+ const u=new URL(trimmed);
+ const id=u.hostname==='youtu.be'?u.pathname.slice(1):u.pathname==='/watch'?u.searchParams.get('v'):u.pathname.split('/')[2];
+ return 'https://www.youtube.com/watch?v='+id;
+}
+export function buildServerLifecycleIntent(input){
+ const {action,pipeline,run}=input??{};
+ if(!['create','delete'].includes(action)||!(pipeline==='video'||isGenericFramework(pipeline))||!safeServerId(pipeline,run))return {ok:false,message:'Enter or select a valid Server run ID.'};
+ const intent={action,pipeline,run};
+ if(action==='delete')return {ok:true,intent};
+ if(pipeline==='video'){
+   const {format,runType}=input;
+   if(!graphFor(format,runType))return {ok:false,message:'Choose a supported format and run type.'};
+   const reference=runType==='reference'?canonicalReference(input.referenceUrl):null;
+   const topic=runType==='original'?serverText(input.topic,12000):'';
+   if(runType==='reference'&&!reference||runType==='original'&&!topic)return {ok:false,message:runType==='reference'?'Enter a valid YouTube reference URL.':'Enter a public-safe topic.'};
+   const brief=serverText(input.brief??'',12000,false);
+   if(brief===null)return {ok:false,message:'The brief is too long or invalid.'};
+   Object.assign(intent,{format,topic,brief});
+   if(reference)intent.reference=reference;
+   if(format!=='clip')intent.direction=runType==='reference'?'reference':'original';
+   if(format==='video')intent.route=reference?'reference':'topic';
+   if(format!=='clip'&&input.effort){
+     if(!['low','medium','high'].includes(input.effort))return {ok:false,message:'Choose a valid effort.'};
+     intent.visual_quality={mode:'effort',level:input.effort};
+   }
+   return {ok:true,intent};
+ }
+ const spec=serverGenericDefinition(pipeline);
+ const objective=serverText(input.objective,12000);
+ if(!objective)return {ok:false,message:'Enter a public-safe objective.'};
+ if(!input.inputs||typeof input.inputs!=='object'||Array.isArray(input.inputs)||Object.keys(input.inputs).some(k=>!spec.inputFields.some(f=>f.id===k)))return {ok:false,message:'Enter the exact framework inputs.'};
+ const inputs={};
+ for(const field of spec.inputFields){
+   const value=serverText(input.inputs[field.id]??'',12000,field.required);
+   if(value===null)return {ok:false,message:'Enter a valid '+field.label+'.'};
+   if(value||field.required)inputs[field.id]=value;
+ }
+ return {ok:true,intent:{...intent,objective,inputs}};
+}
+function sameIntent(a,b){
+ if(a===b)return true;
+ if(!a||!b||typeof a!==typeof b||typeof a!=='object'||Array.isArray(a)||Array.isArray(b))return false;
+ const keys=Object.keys(a);
+ return keys.length===Object.keys(b).length&&keys.every(k=>Object.hasOwn(b,k)&&sameIntent(a[k],b[k]));
+}
+const lifecycleHex=(v,n)=>typeof v==='string'&&v.length===n&&/^[a-f0-9]+$/.test(v)&&v!=='0'.repeat(n);
+export function normalizeServerLifecycleReview(raw,intent){
+ const r=raw?.review;
+ if(!raw||raw.schema!==1||raw.executionAuthorized!==false||typeof raw.reviewId!=='string'||!/^[A-Za-z0-9_-]{21}[AQgw]$/.test(raw.reviewId)||
+    !Number.isSafeInteger(raw.expiresIn)||raw.expiresIn<1||raw.expiresIn>120||!r||!sameIntent(raw.intent,intent)||
+    r.action!==intent?.action||r.pipeline!==intent.pipeline||r.run!==intent.run||!safeServerId(r.pipeline,r.run)||!lifecycleHex(r.expected_head,40)||
+    !Number.isSafeInteger(r.expected_revision)||!(r.action==='create'?r.expected_revision===0&&r.creation_instance===null:r.action==='delete'&&r.expected_revision>0&&lifecycleHex(r.creation_instance,32)))return null;
+ const quote=(r.action==='create'?'Create ':'Delete ')+r.pipeline+'/'+r.run;
+ if(raw.quote!==quote)return null;
+ return {reviewId:raw.reviewId,review:{action:r.action,pipeline:r.pipeline,run:r.run,expectedHead:r.expected_head,expectedRevision:r.expected_revision,creationInstance:r.creation_instance},intent:JSON.parse(JSON.stringify(intent)),quote,expiresIn:raw.expiresIn};
+}
+export function buildServerLifecycleConfirmation(review,quote,confirmed,publicSafe){
+ if(!review||quote!==review.quote||confirmed!==true||publicSafe!==true)return null;
+ return {reviewId:review.reviewId,quote,confirmed:true,publicSafe:true};
+}
+export function normalizeServerLifecycleReceipt(raw,review){
+ const r=review?.review;
+ if(!raw||!r||raw.schema!==1||raw.action!==r.action||raw.pipeline!==r.pipeline||raw.run!==r.run||
+    !lifecycleHex(raw.creation_instance,32)||!lifecycleHex(raw.source_head,40)||raw.source_head===r.expectedHead||
+    raw.revision!==(r.action==='create'?1:r.expectedRevision)||r.action==='delete'&&raw.creation_instance!==r.creationInstance||
+    raw.publication!=='committed'||raw.execution_authorized!==false||typeof raw.drive_pending!=='boolean')return null;
+ return {action:r.action,pipeline:r.pipeline,run:r.run,revision:raw.revision,instance:raw.creation_instance,sourceHead:raw.source_head,drivePending:raw.drive_pending};
+}
+const COMMANDS = Object.freeze(['local_workspace_state','native_login','native_logout','local_create_run','local_delete_run','native_cli','native_cli_write_request','native_server_runs','native_server_framework_runs','native_mcp_start','native_mcp_status','native_mcp_decide','native_mcp_cancel','native_session_resume','native_session_remember','native_session_forget','local_review_details','local_approve_gate','local_review_stage','native_agent_mcp_prepare','native_agent_mcp_confirm','native_agent_mcp_status','native_agent_mcp_decide','native_agent_mcp_cancel','local_retry_rejected','native_server_lifecycle_prepare','native_server_lifecycle_confirm','native_server_lifecycle_cancel']);
 // The renderer is not an authority. Native runtime MUST check local window origin/label
 // and verified principal on each operation; browser and unknown command calls are refused.
 export function createTransport(tauri) {
@@ -494,7 +642,15 @@ export function createTransport(tauri) {
   available:!!invoke,
   call(command,request){
     if(!invoke||!COMMANDS.includes(command))return Promise.reject(new Error('Native command unavailable'));
-    const mutation=command==='local_create_run'||command==='local_delete_run'||command==='native_mcp_decide'||command==='local_review_details'||command==='local_approve_gate'||command==='local_review_stage'||command==='native_agent_mcp_prepare'||command==='native_agent_mcp_confirm'||command==='native_agent_mcp_decide';
+    if(command==='native_server_lifecycle_cancel'){
+      if(!request||Object.keys(request).length!==1||typeof request.reviewId!=='string'||!/^[A-Za-z0-9_-]{21}[AQgw]$/.test(request.reviewId))return Promise.reject(new Error('Invalid review'));
+      return Promise.resolve().then(()=>invoke(command,{reviewId:request.reviewId}));
+    }
+    if(command==='native_server_framework_runs'){
+      if(!request||typeof request!=='object'||Object.keys(request).length!==1||!isGenericFramework(request.pipeline))return Promise.reject(new Error('Invalid framework'));
+      return Promise.resolve().then(()=>invoke(command,{pipeline:request.pipeline}));
+    }
+    const mutation=command==='local_create_run'||command==='local_delete_run'||command==='native_mcp_decide'||command==='local_review_details'||command==='local_approve_gate'||command==='local_review_stage'||command==='native_agent_mcp_prepare'||command==='native_agent_mcp_confirm'||command==='native_agent_mcp_decide'||command==='local_retry_rejected'||command==='native_server_lifecycle_prepare'||command==='native_server_lifecycle_confirm';
     if(mutation&&(!request||typeof request!=='object'))return Promise.reject(new Error('Invalid request'));
     return Promise.resolve().then(()=>invoke(command,mutation?{request}:{}));
   }

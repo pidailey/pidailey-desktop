@@ -152,6 +152,15 @@ echo "Exact verified Linux package installed offline"
 mapfile -t candidates < <(dpkg-query -L "$package" | grep -E '^/usr/bin/[A-Za-z0-9._-]+$')
 [[ ${#candidates[@]} -eq 1 && -x "${candidates[0]}" ]]
 binary=${candidates[0]}
+# Verify exact package runtime/resource closure from the matching source commit.
+[[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" == "${EXPECTED_SHA:-}" ]]
+source_root=$(dirname "$(dirname "$script")")
+[[ $(git -C "$source_root" rev-parse HEAD) == "$EXPECTED_SHA" ]]
+mapfile -t runtime_pins < <(dpkg-query -L "$package" | grep -E '^/usr/lib/[^/]+/local-runtime/RUNTIME-SHA256SUMS$')
+[[ ${#runtime_pins[@]} -eq 1 ]]
+resource_root=$(dirname "$(dirname "${runtime_pins[0]}")")
+python3 -B "$source_root/scripts/verify-bundled-resources.py" --platform linux --resource-root "$resource_root"
+
 root=$(mktemp -d /tmp/pidailey-smoke.XXXXXXXX)
 profile="$root/profile"
 chmod 0711 "$root"

@@ -26,6 +26,22 @@ test('isolated test Python source path derived from trusted fixture, never argv 
  }
 });
 test('only explicit Windows CI step invokes actual ignored native fixture and pure tests under env-clear',()=>{
+ const ci=read('.github/workflows/desktop-build.yml').split('- name: Verify test-only Windows MCP named-pipe companion')[1].split('- name: Build native installer')[0];
+ assert.match(ci,/if: runner.os == 'Windows'/);
+ assert.match(ci,/Resolve-Path 'src-tauri\/windows-python\/python.exe'/);
+ assert.match(ci,/Resolve-Path 'local-mcp\/tests\/test_windows_pipe_candidate.py'/);
+ assert.match(ci,/\$start\.Environment\.Clear\(\)/);
+ assert.match(ci,/ArgumentList.Add\('-I'\)/);
+ assert.match(ci,/ArgumentList.Add\('-B'\)/);
+ assert.match(ci,/WaitForExit\(30000\)/);
+ assert.match(ci,/desktop_mcp_windows::windows_actual_python_companion_both_modes -- --ignored --exact/);
+ const native=read('src-tauri/src/desktop_mcp_windows.rs');
+ assert.match(native,/#\[ignore="requires explicitly authorized interactive Windows native target"\]fn windows_real_child_fixed_both_modes/);
+ assert.match(native,/#\[ignore="requires explicitly authorized interactive Windows native target"\]fn windows_rejected_or_cancelled_peer_never_dispatches/);
+ assert.match(native,/#\[ignore="requires explicit trusted local Windows Python test interpreter"\]\s*fn windows_actual_python_companion_both_modes/);
+});
+
+test('separate exact-main-SHA Windows native QA requires actual ignored fixture pass without release activation',()=>{
  const workflow=read('.github/workflows/windows-native-qa.yml');
  const ci=workflow.split('- name: Verify exact real Windows SDK and MCP native fixture')[1].split('- name: Verify lockfiles remain unchanged')[0];
  assert.match(workflow,/runs-on: windows-2022/);
@@ -33,14 +49,9 @@ test('only explicit Windows CI step invokes actual ignored native fixture and pu
  assert.match(ci,/Resolve-Path 'src-tauri\/windows-python\/python.exe'/);
  assert.match(ci,/Resolve-Path 'local-mcp\/tests\/test_windows_pipe_candidate.py'/);
  assert.match(ci,/\$start\.Environment\.Clear\(\)/);
- assert.match(ci,/ArgumentList.Add\('-I'\)/);
- assert.match(ci,/ArgumentList.Add\('-B'\)/);
+ assert.match(ci,/ArgumentList.Add\('-I'\)/);assert.match(ci,/ArgumentList.Add\('-B'\)/);
  assert.match(ci,/WaitForExit\(30000\)/);
  assert.match(ci,/RunExactFixture 'desktop_mcp_windows::windows_actual_python_companion_both_modes'/);
  assert.match(ci,/-- --ignored --exact --list/);
  assert.match(ci,/Required exact native fixture did not execute successfully/);
- const native=read('src-tauri/src/desktop_mcp_windows.rs');
- assert.match(native,/#\[ignore="requires explicitly authorized interactive Windows native target"\]fn windows_real_child_fixed_both_modes/);
- assert.match(native,/#\[ignore="requires explicitly authorized interactive Windows native target"\]fn windows_rejected_or_cancelled_peer_never_dispatches/);
- assert.match(native,/#\[ignore="requires explicit trusted local Windows Python test interpreter"\]\s*fn windows_actual_python_companion_both_modes/);
 });

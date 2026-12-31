@@ -124,17 +124,19 @@ jobs:
                   assert isinstance(artifact_id, int) and artifact_id > 0
                   assert artifact["expired"] is False
                   assert 0 < artifact["size_in_bytes"] < 2 * 1024**3
-                  if artifact.get("workflow_run"):
-                      assert artifact["workflow_run"]["id"] == int(run_id)
-                      assert artifact["workflow_run"]["head_sha"] == sha
+                  provenance = artifact.get("workflow_run")
+                  assert isinstance(provenance, dict), "Artifact provenance must be present"
+                  assert provenance["id"] == int(run_id)
+                  assert provenance["head_sha"] == sha
+                  assert re.fullmatch(r"sha256:[0-9a-f]{64}", artifact.get("digest") or ""), "Artifact digest must be present"
                   archive = root / f"{platform}.zip"
                   with archive.open("xb") as file:
                       subprocess.run(
                           ["gh", "api", f"repos/{repo}/actions/artifacts/{artifact_id}/zip"],
                           check=True, stdout=file
                       )
-                  if artifact.get("digest"):
-                      assert artifact["digest"] == "sha256:" + digest(archive), "Artifact archive digest mismatch"
+                  assert archive.stat().st_size == artifact["size_in_bytes"], "Artifact archive size mismatch"
+                  assert artifact["digest"] == "sha256:" + digest(archive), "Artifact archive digest mismatch"
                   native_names = {
                       "windows-x64": {f"Pidailey_{version}_x64-setup.exe"},
                       "macos-arm64": {f"Pidailey_{version}_aarch64.dmg"},
@@ -159,8 +161,13 @@ jobs:
                           assert not entry.is_dir()
                           assert not stat.S_ISLNK(entry.external_attr >> 16)
                           assert 0 < entry.file_size <= (4096 if filename == "SHA256SUMS.txt" else 1024**3)
+                          written = 0
                           with bundle.open(entry) as source_file, (platform_dir / filename).open("xb") as target_file:
-                              shutil.copyfileobj(source_file, target_file)
+                              for block in iter(lambda: source_file.read(1024*1024), b""):
+                                  written += len(block)
+                                  assert written <= entry.file_size, "Unexpected archive expansion"
+                                  target_file.write(block)
+                          assert written == entry.file_size, "Truncated archive member"
                   manifest = platform_dir / "SHA256SUMS.txt"
                   assert manifest.is_file()
                   installers = {path.name: path for path in platform_dir.iterdir() if path.name != manifest.name}
@@ -200,8 +207,15 @@ jobs:
                   "not Apple-notarized. Follow your operating system's security policy; do not disable it. "
                   "Verify the download against SHA256SUMS.txt. Native installation and live authenticated "
                   "site behavior require testing on your actual operating system.\n\n"
-                  "This desktop preview uses the existing live Pidailey websites; it does not deploy, "
-                  "change authentication, or add an unsigned native auto-updater.\n",
+                  "This is a desktop preview only, not a stable release or production cutover. The desktop code "
+                  "may include a bundled local workspace, separate native sign-in and account-scoped local "
+                  "runtime/agent integrations; the exact verified build and installed-preview evidence determine "
+                  "availability. Successful installer builds alone do not establish deployed authentication, "
+                  "real account access, compatible agent pairing, or installed-device behavior. Hosted CI "
+                  "checks are not physical Windows 10/11 or macOS device certification. "
+                  "Standalone signed native update trust remains disabled; the preview is not eligible for "
+                  "automatic update. Microsoft Store submission and OS signing are separate, not claimed here. "
+                  "No website deployment or workflow cutover is performed by this release mechanism.\n",
                   encoding="utf-8"
               )
 

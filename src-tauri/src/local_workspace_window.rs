@@ -86,6 +86,12 @@ fn build(app:&tauri::AppHandle, visible:bool, startup:Option<Arc<crate::startup:
         .build()?;
     let handle=app.clone();
     window.on_window_event(move|event|{
+        // Losing focus, closing/destruction, or a resize (platform minimize
+        // events differ) revokes only a pending native Server review. No UI
+        // geometry/focus query or blocking authentication lock in callback.
+        if matches!(event,WindowEvent::Focused(false)|WindowEvent::Resized(_)|WindowEvent::CloseRequested{..}|WindowEvent::Destroyed){
+            if let Some(bridge)=handle.try_state::<crate::local_workspace_bridge::Bridge>(){bridge.invalidate_server_lifecycle_review();}
+        }
         if matches!(event,WindowEvent::CloseRequested{..}|WindowEvent::Destroyed){
             if let Some(bridge)=handle.try_state::<crate::local_workspace_bridge::Bridge>(){bridge.cancel_mcp();}
             if preview {handle.exit(0);}

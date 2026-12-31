@@ -293,7 +293,7 @@ mod linux {
 
     pub(super) fn call(app: &AppHandle, principal: &Value, operation: &str, args: Value) -> Result<Value, &'static str> {
         if !matches!(operation, "initialize" | "list_definitions" | "list_runs" | "status" | "create" | "delete"
-                              | "review_details" | "approve_gate" | "review_stage") {
+                              | "review_details" | "approve_gate" | "review_stage" | "retry_rejected") {
             return Err(ERROR);
         }
         let account = principal.get("account_id").and_then(Value::as_str).ok_or(ERROR)?;
@@ -314,7 +314,7 @@ mod linux {
         }
         let input=serde_json::json!({"schema":1,"workspace":workspace,"principal":principal,
             "operation":operation,"args":args});
-        let deadline=if matches!(operation,"review_details"|"approve_gate"|"review_stage"){
+        let deadline=if matches!(operation,"review_details"|"approve_gate"|"review_stage" | "retry_rejected"){
             REVIEW_DEADLINE
         }else{DEADLINE};
         invoke_fixed(&python,&resource,WorkerEntry::Human,input,deadline)

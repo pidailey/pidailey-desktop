@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {
  CATALOG,GRAPHS,DEFINITION_SHA256,graphFor,isYouTubeReference,buildCreateRequest,
- buildDeleteRequest,normalizeState,normalizeServerRuns,normalizeMcpState,buildMcpDecision,pendingPairing,createTransport,buildReviewTarget,normalizeReviewDetails,buildReviewDecision,reviewReceiptMatches,buildAgentTarget,normalizeAgentPair,buildAgentPairDecision
+ buildDeleteRequest,normalizeState,normalizeServerRuns,normalizeMcpState,buildMcpDecision,pendingPairing,createTransport,buildReviewTarget,normalizeReviewDetails,buildReviewDecision,reviewReceiptMatches,buildAgentTarget,normalizeAgentPair,buildAgentPairDecision,isGenericFramework,normalizeServerFrameworkRuns,buildRetryTarget,buildRetryRequest,retryReceiptMatches,retryReadbackMatches,normalizeCliWriteReply,serverGenericDefinition,buildServerLifecycleIntent,normalizeServerLifecycleReview,buildServerLifecycleConfirmation,normalizeServerLifecycleReceipt
 } from '../frontend/workflow-local-model.mjs';
 const agentMap=graph=>Object.fromEntries(GRAPHS[graph].map(s=>[s.id,s.suggestedAgent]));
 const original={format:'video',runType:'original',runId:'local-new',topic:'Original local topic',referenceUrl:'',agents:agentMap('video-v8-topic')};
@@ -218,7 +218,144 @@ test('assigned agent scope confirmation and peer approval are independent exact 
  assert.equal(normalizeAgentPair({...agentWaiting,socketPath:'/tmp/../agent.sock'},agentTarget),null);
  assert.equal(normalizeAgentPair({...agentWaiting,phase:'active',expiresIn:900},agentTarget).command,null);
 });
-
+const genericList={schema:1,mode:'server',pipeline:'research',runs:[{run_id:'first-research',title:'must not render',can_delete:true}],freshness:{observed_at:'2026-12-31T10:00:00.000Z',stale:false},detail_available:false};
+test('generic Server list availability is native explicit and independent of local runtime availability',()=>{
+ assert.equal(normalizeState(signed).serverFrameworkListAvailable,false);
+ assert.equal(normalizeState({...signed,serverFrameworkListAvailable:'true'}).serverFrameworkListAvailable,false);
+ assert.equal(normalizeState({...signed,serverFrameworkListAvailable:true,localAvailable:false}).serverFrameworkListAvailable,true);
+ assert.equal(normalizeState({...signed,workspaceAccess:false,serverFrameworkListAvailable:true}).serverFrameworkListAvailable,false);
+ assert.equal(normalizeState({authenticated:false,serverFrameworkListAvailable:true}).serverFrameworkListAvailable,false);
+ assert.deepEqual(CATALOG.filter(x=>isGenericFramework(x.id)).map(x=>x.id),['builder','software','research','projects','orchestration','data-analysis','security','design','marketing','documents','game-development','support','audio','education','e-commerce']);
+});
+test('generic Server metadata is exact pipeline-bound list-only, no guessed detail/action or stale fallback',()=>{
+ const result=normalizeServerFrameworkRuns(genericList,'research');
+ assert.deepEqual(result,{pipeline:'research',runs:[{runId:'first-research'}],freshness:{observedAt:genericList.freshness.observed_at,stale:false},detailAvailable:false});
+ for(const malformed of [{...genericList,pipeline:'software'},{...genericList,mode:'local'},{...genericList,detail_available:true},{...genericList,freshness:{observed_at:null,stale:false}},
+    {...genericList,freshness:{...genericList.freshness,stale:true}},{...genericList,runs:[{run_id:'../escape'}]},{...genericList,runs:[{run_id:'constructor'}]},
+    {...genericList,runs:[{run_id:'same'},{run_id:'same'}]},{...genericList,runs:Array.from({length:101},(_,i)=>({run_id:'run-'+i}))}])assert.equal(normalizeServerFrameworkRuns(malformed,'research'),null);
+ assert.equal(normalizeServerFrameworkRuns(genericList,'video'),null);assert.equal(normalizeServerFrameworkRuns(genericList,'research/extra'),null);
+ assert.deepEqual(normalizeServerFrameworkRuns({...genericList,runs:[]},'research').runs,[]);
+});
+test('native generic Server command has one fixed flat catalog argument, not an arbitrary route or wrapper',async()=>{
+ const calls=[];const transport=createTransport({invoke:(...args)=>{calls.push(args);return {};}});
+ await transport.call('native_server_framework_runs',{pipeline:'research'});
+ assert.deepEqual(calls,[['native_server_framework_runs',{pipeline:'research'}]]);
+ for(const request of [undefined,{pipeline:'video'},{pipeline:'unknown'},{pipeline:'security',token:'forbidden'},{pipeline:'https://example.test'}])await assert.rejects(()=>transport.call('native_server_framework_runs',request));
+ assert.equal(calls.length,1);
+});
+const retryAction={stageId:'02-storyboard',expectedAttempt:2};
+const retryRaw={...run,revision:5,retryActions:[retryAction]};
+const retryTarget={runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:5,...retryAction};
+const retryReceipt={scope:'local_only',mode:'local',runId:run.runId,graph:run.graph,runInstance:run.runInstance,stageId:retryAction.stageId,attempt:3,revision:6,status:'assigned',artifactsRetained:true};
+test('retry requires verified Full-access projection and bounded rejected attempt, never inferred from run status',()=>{
+ const full=normalizeState({...signed,retryAvailable:true,runs:[retryRaw]});
+ assert.equal(full.retryAvailable,true);assert.deepEqual(buildRetryTarget(full.runs[0],retryAction),retryTarget);
+ for(const changed of [{...signed,retryAvailable:'true',runs:[retryRaw]},{...signed,retryAvailable:true,localAvailable:false,runs:[retryRaw]},
+    {...signed,retryAvailable:true,account:{...signed.account,role:'Read only'},runs:[retryRaw]}]){
+   const state=normalizeState(changed);assert.equal(state.retryAvailable,false);assert.equal(state.runs[0]?.retryActions.length??0,0);
+ }
+ for(const malformed of [{...retryRaw,retryActions:undefined},{...retryRaw,retryActions:[{...retryAction,expectedAttempt:8}]},{...retryRaw,retryActions:[{...retryAction,stageId:'unknown'}]},
+    {...retryRaw,retryActions:[retryAction,retryAction]},{...retryRaw,stages:[]}])assert.equal(buildRetryTarget(normalizeState({...signed,retryAvailable:true,runs:[malformed]}).runs[0],retryAction),null);
+});
+test('retry request requires explicit confirmation and exact run identity, revision and rejected attempt',()=>{
+ const row=normalizeState({...signed,retryAvailable:true,runs:[retryRaw]}).runs[0];
+ assert.equal(buildRetryRequest(row,retryTarget,false),null);
+ assert.equal(buildRetryRequest(row,{...retryTarget,expectedRevision:4},true),null);
+ assert.equal(buildRetryRequest(row,{...retryTarget,expectedAttempt:1},true),null);
+ assert.equal(buildRetryRequest(row,{...retryTarget,runInstance:'other'},true),null);
+ assert.deepEqual(buildRetryRequest(row,retryTarget,true),{...retryTarget,confirmed:true});
+});
+test('retry success demands exact next-attempt receipt, preserved evidence and authoritative next-revision readback',()=>{
+ assert.equal(retryReceiptMatches(retryReceipt,retryTarget),true);
+ for(const wrong of [{...retryReceipt,artifactsRetained:false},{...retryReceipt,attempt:2},{...retryReceipt,revision:5},{...retryReceipt,mode:'server'},{...retryReceipt,status:'approved_local'}])assert.equal(retryReceiptMatches(wrong,retryTarget),false);
+ const after=normalizeState({...signed,retryAvailable:true,runs:[{...retryRaw,revision:6,retryActions:[]}]}).runs[0];
+ assert.equal(retryReadbackMatches(after,retryTarget),true);
+ for(const wrong of [{...retryRaw,revision:6,retryActions:undefined},{...retryRaw,revision:7,retryActions:[]},{...retryRaw,revision:6,stages:[],retryActions:[]},{...retryRaw,revision:6,retryActions:[{...retryAction,expectedAttempt:3}]}]){
+   assert.equal(retryReadbackMatches(normalizeState({...signed,retryAvailable:true,runs:[wrong]}).runs[0],retryTarget),false);
+ }
+ const stages=GRAPHS[run.graph].map(s=>({id:s.id,state:'assigned',attempt:s.id===retryAction.stageId?3:1}));
+ assert.equal(retryReadbackMatches(normalizeState({...signed,retryAvailable:true,runs:[{...retryRaw,revision:6,retryActions:[],stages}]}).runs[0],retryTarget),true);
+ assert.equal(retryReadbackMatches(normalizeState({...signed,retryAvailable:true,runs:[{...retryRaw,revision:6,retryActions:[],stages:stages.map(s=>({...s,attempt:1}))}]}).runs[0],retryTarget),false);
+});
+test('retry uses only fixed typed native command and explicit request wrapper',async()=>{
+ const calls=[];const transport=createTransport({invoke:(...args)=>{calls.push(args);return {};}});
+ const req={...retryTarget,confirmed:true};
+ await transport.call('local_retry_rejected',req);
+ assert.deepEqual(calls,[['local_retry_rejected',{request:req}]]);
+ await assert.rejects(()=>transport.call('local_retry_rejected'));
+});
+test('SDK write mode is separate exact native capability only for verified Full Local workspace',()=>{
+ assert.equal(normalizeState(signed).cliWriteAvailable,false);
+ assert.equal(normalizeState({...signed,cliWriteAvailable:'true'}).cliWriteAvailable,false);
+ assert.equal(normalizeState({...signed,cliWriteAvailable:true,localAvailable:false}).cliWriteAvailable,false);
+ assert.equal(normalizeState({...signed,account:{...signed.account,role:'Read only'},cliWriteAvailable:true}).cliWriteAvailable,false);
+ assert.equal(normalizeState({...signed,workspaceAccess:false,cliWriteAvailable:true}).cliWriteAvailable,false);
+ assert.equal(normalizeState({authenticated:false,cliWriteAvailable:true}).cliWriteAvailable,false);
+ assert.equal(normalizeState({...signed,cliWriteAvailable:true}).cliWriteAvailable,true);
+});
+test('native SDK write response distinguishes exact successful opened and declined OS consent, never guesses',()=>{
+ assert.equal(normalizeCliWriteReply({opened:true,scope:'local_write'}),'opened');
+ assert.equal(normalizeCliWriteReply({opened:false,scope:'local_write',cancelled:true}),'cancelled');
+ for(const raw of [null,{opened:true,scope:'local_read'},{opened:'true',scope:'local_write'},{opened:false,scope:'local_write'},{opened:true,scope:'local_write',cancelled:true}])assert.equal(normalizeCliWriteReply(raw),null);
+});
+test('native SDK write request accepts no renderer approval, role, credentials or path',async()=>{
+ const calls=[];const transport=createTransport({invoke:(...args)=>{calls.push(args);return {};}});
+ await transport.call('native_cli');await transport.call('native_cli_write_request',{approve:true,token:'ignored',path:'/private',scope:'server'});
+ assert.deepEqual(calls,[['native_cli',{}],['native_cli_write_request',{}]]);
+ await assert.rejects(()=>transport.call('native_cli_write'));
+});
+test('Server lifecycle capability requires explicit verified Full and does not depend on Local support',()=>{
+ assert.equal(normalizeState(signed).serverLifecycleAvailable,false);
+ assert.equal(normalizeState({...signed,serverLifecycleAvailable:'true'}).serverLifecycleAvailable,false);
+ assert.equal(normalizeState({...signed,serverLifecycleAvailable:true,localAvailable:false}).serverLifecycleAvailable,true);
+ assert.equal(normalizeState({...signed,account:{...signed.account,role:'Read only'},serverLifecycleAvailable:true}).serverLifecycleAvailable,false);
+ assert.equal(normalizeState({...signed,workspaceAccess:false,serverLifecycleAvailable:true}).serverLifecycleAvailable,false);
+ assert.equal(normalizeState({authenticated:false,serverLifecycleAvailable:true}).serverLifecycleAvailable,false);
+});
+test('canonical Server create intent supports five Video routes and all 15 pinned generic definitions; no invented fields',()=>{
+ for(const [format,runType] of [['short','original'],['short','reference'],['video','original'],['video','reference'],['clip','reference']]){
+   const built=buildServerLifecycleIntent({action:'create',pipeline:'video',run:'Run_01',format,runType,topic:'Original public story',referenceUrl:'https://youtu.be/ABCDEFGHIJK',effort:'medium'});
+   assert.equal(built.ok,true);assert.equal(built.intent.format,format);
+   assert.equal(built.intent.topic,runType==='reference'?'':'Original public story');
+   assert.equal(built.intent.reference,runType==='reference'?'https://www.youtube.com/watch?v=ABCDEFGHIJK':undefined);
+   assert.equal(built.intent.direction,format==='clip'?undefined:runType);
+   assert.equal(built.intent.route,format==='video'?(runType==='reference'?'reference':'topic'):undefined);
+   assert.equal(built.intent.visual_quality?.level,format==='clip'?undefined:'medium');
+ }
+ for(const pipeline of CATALOG.filter(f=>f.id!=='video').map(f=>f.id)){
+   const spec=serverGenericDefinition(pipeline);assert(spec.objectiveLabel);assert(spec.inputFields.some(f=>f.id==='brief'&&f.required));
+   const built=buildServerLifecycleIntent({action:'create',pipeline,run:'public-run',objective:'Public goal',inputs:{brief:'Public brief',constraints:'Public constraints',...(pipeline==='e-commerce'?{'shopify-store':'public-store'}:{})}});
+   assert.equal(built.ok,true);assert.equal(built.intent.inputs.brief,'Public brief');assert.equal(built.intent.definition,undefined);
+ }
+ assert.equal(buildServerLifecycleIntent({action:'create',pipeline:'video',run:'draft-reserved',format:'short',runType:'original',topic:'Story'}).ok,false);
+ assert.equal(buildServerLifecycleIntent({action:'create',pipeline:'video',run:'run',format:'clip',runType:'original',topic:'Story'}).ok,false);
+ assert.equal(buildServerLifecycleIntent({action:'create',pipeline:'video',run:'run',format:'short',runType:'reference',referenceUrl:'https://youtube.com.evil.invalid/watch?v=ABCDEFGHIJK'}).ok,false);
+ assert.equal(buildServerLifecycleIntent({action:'create',pipeline:'research',run:'run',objective:'Goal',inputs:{brief:'x',constraints:'y',owner:'forbidden'}}).ok,false);
+ assert.deepEqual(buildServerLifecycleIntent({action:'delete',pipeline:'research',run:'run',creator:'ignored'}).intent,{action:'delete',pipeline:'research',run:'run'});
+});
+const serverIntent={action:'delete',pipeline:'research',run:'public-run'};
+const serverReviewRaw={schema:1,reviewId:'a'.repeat(21)+'A',review:{action:'delete',pipeline:'research',run:'public-run',expected_head:'a'.repeat(40),expected_revision:4,creation_instance:'b'.repeat(32)},intent:{...serverIntent},quote:'Delete research/public-run',expiresIn:120,executionAuthorized:false};
+test('opaque native review must echo exact intent, bounded expiry, canonical scope, run instance, source and confirmation quote',()=>{
+ const review=normalizeServerLifecycleReview(serverReviewRaw,serverIntent);assert.equal(review.review.creationInstance,'b'.repeat(32));
+ for(const raw of [{...serverReviewRaw,reviewId:'invalid'},{...serverReviewRaw,reviewId:'a'.repeat(22)},{...serverReviewRaw,executionAuthorized:true},{...serverReviewRaw,quote:'Delete another'},
+    {...serverReviewRaw,expiresIn:121},{...serverReviewRaw,intent:{...serverIntent,owner:'untrusted'}},{...serverReviewRaw,review:{...serverReviewRaw.review,expected_revision:0}},{...serverReviewRaw,review:{...serverReviewRaw.review,creation_instance:null}}])assert.equal(normalizeServerLifecycleReview(raw,serverIntent),null);
+ assert.equal(buildServerLifecycleConfirmation(review,'Delete research/public-run ',true,true),null);
+ assert.equal(buildServerLifecycleConfirmation(review,review.quote,false,true),null);assert.equal(buildServerLifecycleConfirmation(review,review.quote,true,false),null);
+ assert.deepEqual(buildServerLifecycleConfirmation(review,review.quote,true,true),{reviewId:review.reviewId,quote:review.quote,confirmed:true,publicSafe:true});
+ const receipt={schema:1,action:'delete',pipeline:'research',run:'public-run',creation_instance:'b'.repeat(32),revision:4,source_head:'c'.repeat(40),publication:'committed',execution_authorized:false,drive_pending:true};
+ assert.equal(normalizeServerLifecycleReceipt(receipt,review).drivePending,true);
+ for(const raw of [{...receipt,creation_instance:'d'.repeat(32)},{...receipt,source_head:'a'.repeat(40)},{...receipt,execution_authorized:true},{...receipt,publication:'pending'},{...receipt,drive_pending:undefined}])assert.equal(normalizeServerLifecycleReceipt(raw,review),null);
+});
+test('Server lifecycle native commands are only fixed typed prepare, confirm and local cancel',async()=>{
+ const calls=[];const transport=createTransport({invoke:(...args)=>{calls.push(args);return {};}});
+ const confirm={reviewId:serverReviewRaw.reviewId,quote:serverReviewRaw.quote,confirmed:true,publicSafe:true};
+ await transport.call('native_server_lifecycle_prepare',serverIntent);
+ await transport.call('native_server_lifecycle_confirm',confirm);
+ await transport.call('native_server_lifecycle_cancel',{reviewId:confirm.reviewId});
+ assert.deepEqual(calls,[['native_server_lifecycle_prepare',{request:serverIntent}],['native_server_lifecycle_confirm',{request:confirm}],['native_server_lifecycle_cancel',{reviewId:confirm.reviewId}]]);
+ await assert.rejects(()=>transport.call('native_server_lifecycle_cancel',{reviewId:confirm.reviewId,token:'bad'}));
+ await assert.rejects(()=>transport.call('native_server_lifecycle_execute',{action:'delete'}));
+});
 const winPipe=String.raw`\\.\pipe\Pidailey.MCP.`+'a'.repeat(32);
 const winPeer={pid:200,executable:String.raw`C:\Program Files\Trusted Agent\agent.exe`,parentPid:80,parentExecutable:String.raw`C:\Program Files\Trusted Agent\client.exe`};
 const winWait={phase:'waiting',attemptId:'native-win-pair',transport:'windows_pipe',platform:'windows',pipeName:winPipe,expiresIn:90};

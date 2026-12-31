@@ -58,7 +58,7 @@ test('native chrome and terminal cannot enlarge the remote WebView trust boundar
   const sdkHandoff = resolve(root,"src-tauri/src/sdk_handoff.rs");
   const handoffSrc = readFileSync(sdkHandoff,"utf8");
   assert.equal((handoffSrc.match(/\bCommand::new\(/g)??[]).length,3);
-  assert.match(handoffSrc,/\.arg\("--desktop-handoff"\)/);
+  assert.match(handoffSrc,/\.arg\(if matches!\(launch,Launch::BundledWrite\(_\)\)\{"--desktop-write-handoff-v2"\}else\{"--desktop-handoff"\}\)/);
   assert.match(handoffSrc,/UnixStream::pair\(\)/);
   assert.match(handoffSrc,/cmd\.env_clear\(\)/);
   const windowsRuntime=resolve(root,"src-tauri/src/local_runtime_windows.rs");
@@ -71,31 +71,33 @@ test('native chrome and terminal cannot enlarge the remote WebView trust boundar
   const mcpExternal=resolve(root,"src-tauri/src/desktop_mcp_external.rs");
   const externalProduction=readFileSync(mcpExternal,'utf8').split('#[cfg(all(test,')[0];
   assert.doesNotMatch(externalProduction,/\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
-  // New recovery and Windows pipe code do not launch child processes in
-  // production. Exact disposable test fixtures alone may spawn the current
-  // test executable or the source-pinned bundled Python.
+  // The one disposable crash helper is compiled only under cfg(test).
+  // Keep the production recovery module itself strictly subprocess-free.
   const recovery=resolve(root,"src-tauri/src/desktop_mcp_socket_recovery.rs");
-  const recoverySrc=readFileSync(recovery,'utf8');
-  const recoveryCut=recoverySrc.indexOf('#[cfg(test)] mod tests');
-  assert.ok(recoveryCut>0);
-  assert.doesNotMatch(recoverySrc.slice(0,recoveryCut),/\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
-  const recoveryFixture=recoverySrc.slice(recoveryCut);
-  assert.equal((recoveryFixture.match(/\bCommand::new\(/g)??[]).length,1);
-  assert.match(recoveryFixture,/Command::new\(std::env::current_exe\(\)\.unwrap\(\)\)/);
-  assert.match(recoveryFixture,/"--ignored","--exact","desktop_mcp_socket_recovery::linux::tests::crash_child"/);
-  const windowsMcp=resolve(root,"src-tauri/src/desktop_mcp_windows.rs");
-  const windowsMcpSrc=readFileSync(windowsMcp,'utf8').replace(/\r\n/g,'\n');
-  const windowsMcpCut=windowsMcpSrc.indexOf('#[cfg(test)]\nfn connect_fixture');
+  const recoverySource=readFileSync(recovery,"utf8");
+  const recoveryParts=recoverySource.split('#[cfg(test)] mod tests {');
+  assert.equal(recoveryParts.length,2);
+  assert.doesNotMatch(recoveryParts[0],/\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
+  assert.equal((recoveryParts[1].match(/\bCommand::new\(/g)??[]).length,1);
+  assert.match(recoveryParts[1],/Command::new\(std::env::current_exe\(\)\.unwrap\(\)\)/);
+  assert.match(recoveryParts[1],/"--ignored","--exact","desktop_mcp_socket_recovery::linux::tests::crash_child"/);
+  // The reviewed Windows transport is compiled but release-gated off.
+  // Its only subprocesses are test functions using exact fixture targets.
+  const windowsMcpTest=resolve(root,"src-tauri/src/desktop_mcp_windows.rs");
+  const windowsMcpSource=readFileSync(windowsMcpTest,"utf8").replace(/\r\n/g,"\n");
+  assert.match(windowsMcpSource,/#!\[cfg\(windows\)\]/);
+  assert.match(windowsMcpSource,/const REVIEWED_WINDOWS_TARGET_QA:bool=false/);
+  const windowsMcpCut=windowsMcpSource.indexOf("#[cfg(test)]\nfn connect_fixture");
   assert.ok(windowsMcpCut>0);
-  assert.doesNotMatch(windowsMcpSrc.slice(0,windowsMcpCut),/\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
-  const windowsFixtures=windowsMcpSrc.slice(windowsMcpCut);
-  assert.equal((windowsFixtures.match(/\bCommand::new\(/g)??[]).length,3);
-  assert.equal((windowsFixtures.match(/Command::new\(std::env::current_exe\(\)\.unwrap\(\)\)/g)??[]).length,2);
-  assert.match(windowsFixtures,/#\[test\]\s*#\[ignore="requires explicit trusted local Windows Python test interpreter"\]\s*fn windows_actual_python_companion_both_modes/);
-  assert.match(windowsFixtures,/verified_test_python\(&candidate\)/);
-  assert.match(windowsFixtures,/Command::new\(&python\)\s*\.arg\("-I"\)\.arg\("-B"\)/);
-  assert.match(windowsFixtures,/\.env_clear\(\)\.env\("SystemRoot",&windows\)\.env\("WINDIR",&windows\)/);
-  for (const other of rust.filter(p => ![terminal,sdkManager,runtime,sdkHandoff,windowsRuntime,windowsSdk,mcpBroker,mcpExternal,recovery,windowsMcp].includes(p))) {
+  assert.doesNotMatch(windowsMcpSource.slice(0,windowsMcpCut),/\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
+  assert.equal((windowsMcpSource.match(/\bCommand::new\(/g)??[]).length,3);
+  assert.equal((windowsMcpSource.match(/Command::new\(&python\)/g)??[]).length,1);
+  assert.match(windowsMcpSource,/crate::local_runtime_windows::verified_test_python\(&candidate\)/);
+  assert.match(windowsMcpSource,/Command::new\(&python\)\s*\.arg\("-I"\)\.arg\("-B"\)/);
+  assert.match(windowsMcpSource,/\.env_clear\(\)\.env\("SystemRoot",&windows\)\.env\("WINDIR",&windows\)/);
+  assert.equal((windowsMcpSource.match(/Command::new\(std::env::current_exe\(\)\.unwrap\(\)\)/g)??[]).length,2);
+  assert.match(readFileSync(resolve(root,"src-tauri/src/main.rs"),"utf8"),/#\[cfg\(target_os="windows"\)\]\s*mod desktop_mcp_windows;/);
+  for (const other of rust.filter(p => ![terminal,sdkManager,runtime,sdkHandoff,windowsRuntime,windowsSdk,mcpBroker,mcpExternal,recovery,windowsMcpTest].includes(p))) {
     assert.doesNotMatch(readFileSync(other, 'utf8'), /\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
   }
   for (const page of filesUnder(join(root,'frontend')).filter(p => /\.(?:html|js|mjs|css)$/.test(p))) {

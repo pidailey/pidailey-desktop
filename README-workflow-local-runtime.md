@@ -2,7 +2,7 @@
 
 This entry is separate from the existing browser site and the earlier inert pinned website-resource preview. It uses the exact already bundled transparent Pidailey mark and Google Sans Latin font. The renderer has no remote requests, credential inputs, storage of sessions, dynamic command names, or browser navigation. It is **not** authentication authority.
 
-Native integration must load exactly `frontend/workflow-local.html` in the dedicated `local-workspace` WebView label and restrict the twenty-two commands to the exact installed application origin/route and label. Do not grant these capabilities to the remote Workflow/Console preview. The app CSP must allow self script modules and the exact documented Tauri-local IPC transport origin only. The page's meta CSP additionally denies remote asset/network/form/frame/object access. Existing browser UI and preview resources are unchanged.
+Native integration must load exactly `frontend/workflow-local.html` in the dedicated `local-workspace` WebView label and restrict the twenty-eight commands to the exact installed application origin/route and label. Do not grant these capabilities to the remote Workflow/Console preview. The app CSP must allow self script modules and the exact documented Tauri-local IPC transport origin only. The page's meta CSP additionally denies remote asset/network/form/frame/object access. Existing browser UI and preview resources are unchanged.
 
 ## Native contract
 
@@ -78,6 +78,91 @@ displayed; the renderer never executes commands or receives grant secrets.
 Pending pairing status is bounded and visible-dialog-only. Active status
 requires explicit refresh; returning to the view never approves anything.
 Closing/hiding scrubs display; native owns cancellation and revocation.
+
+### Generic Server framework lists (future native capability)
+
+The 15 pinned generic catalog frameworks stay separate from local execution
+and the established Video Server view. Only a verified approved native
+workspace reporting the exact `serverFrameworkListAvailable: true` capability
+can request a generic list. Selecting a generic framework in Server mode or
+explicitly refreshing it invokes the fixed typed
+`native_server_framework_runs({pipeline})` operation, never a general HTTP
+route. The bounded response must match the selected exact framework, fresh
+server observation and explicit `detail_available: false`; only unique run
+IDs are displayed. No stage counts, statuses, creators, action controls or
+run detail are invented. Local mode, hidden state, disabled capability,
+stale/mismatched replies and account changes never yield a cloud fallback
+or background generic polling. Backend activation is separately gated and
+must remain off until the paired endpoint is deployed and verified.
+
+### Explicit rejected-stage retry (future native capability)
+
+A local retry is displayed only when the verified native Full-access workspace
+reports `retryAvailable: true` and the exact owner run row supplies a
+bounded `retryActions` projection for the rejected stage. The renderer
+selects the immutable run instance, graph, revision, stage and attempt; the
+confirmation view clearly names the new attempt and retained prior evidence.
+An explicit checked confirmation is required before invoking the one fixed
+`local_retry_rejected` command. A next-revision/next-attempt receipt asserting
+retained artifacts and a matching authoritative native readback with the old
+retry action removed are both required before reporting success. If a stage
+projection is present, the new assigned attempt must also match. Rejected
+or uncertain native replies are never automatically retried; stale scope,
+hidden view, permission change or account generation changes close and scrub
+the dialog. The new attempt has no automatic agent dispatch, approval or
+publication; Server and generic Server lists never show this local action.
+
+### Temporary Local SDK write mode (future native consent capability)
+
+The normal terminal icon always invokes the existing read-only Local SDK.
+A separate **Write SDK…** action is displayed only for a verified Full-access
+Local Video workspace reporting the exact native `cliWriteAvailable: true`
+capability (currently future Linux support; Windows/macOS remain unavailable).
+A click invokes only the fixed no-argument
+`native_cli_write_request({})` command. It passes no renderer-supplied
+approval, credentials, account, permission, path or command text. The native
+OS consent modal and authenticated child handshake are authoritative; declining
+opens no write session. The UI distinguishes exact native opened/declined
+responses, refreshes authoritative workspace state before reporting success,
+and suppresses duplicate pending requests. Hidden or changed accounts never
+display late results or initiate hidden readback. Server and unsupported
+framework views do not offer write mode. No automatic launch, retry, Server
+fallback, privilege escalation or native release activation is performed.
+
+### Explicit reviewed Server create/delete (future capability)
+
+A verified Full account must receive exact native
+`serverLifecycleAvailable: true` and a fresh selected Server list before any
+lifecycle review is offered. Local creation remains a separate action and
+cannot fall back to Server. The supported creation intake uses five pinned
+Video format/type variants and the exact 15 generic catalog definitions
+(public-safe objective and input fields, default Builder definition). The
+user explicitly checks public-safe draft inputs before the fixed native
+prepare command. Saved styles and arbitrary custom definitions are not
+offered in this initial typed contract.
+
+A listed run for which Full access and lifecycle capability are present has
+only a **Review deletion** eligibility lookup at first. It is not a claim
+of ownership or deletion authority. The final Delete control appears only
+after native verifies exact creator/account receipt, immutable instance,
+revision and source head and returns the bounded, matching review.
+Both create and delete render the exact sanitized intent, full reviewed
+source head, revision and instance, show the consequences, require explicit
+confirmation and exact typed canonical quote (`Create pipeline/run` or
+`Delete pipeline/run`). The renderer receives only a short-lived opaque
+local review ID, never authority, HMAC, token, account ID, provider path,
+or general HTTP capability. Native is authoritative.
+
+Confirmation is one use; the UI never resends it automatically. Exact
+sanitized committed receipt and visible selected list readback are both
+required to announce creation/deletion. Managed-storage pending results
+are reported separately, never as completed setup/cleanup, and no agent is
+dispatched. An uncertain outcome blocks further lifecycle review until
+a fresh user request. Visible explicit Close/Cancel discards the native
+local review; hidden or session/selection changes scrub all intent and
+quote fields without hidden requests. Review expiry only updates the local
+countdown. No background lifecycle polling, mutation fallback, automatic
+confirmation, publication or production activation is added by this overlay.
 
 ### Windows Local MCP transport (future, release-gated)
 

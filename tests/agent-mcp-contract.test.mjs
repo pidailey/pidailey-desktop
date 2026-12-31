@@ -24,7 +24,7 @@ test('both modes are mutually exclusive and native cancel invalidates both',()=>
  assert.match(pair,/mcp_mode.lock\(/);assert.match(pair,/bridge.mcp.busy\(\)/);
  assert.match(readonly,/mcp_mode.lock\(/);assert.match(readonly,/bridge.agent_mcp.busy\(\)/);
  assert.match(pair,/worker_live=false/);assert.match(readonly,/worker_live=false/);
- assert.match(bridge,/fn cancel_mcp\(&self\)\{self.mcp.cancel\(\);self.agent_mcp.cancel\(\);\}/);
+ assert.match(bridge,/fn cancel_mcp\(&self\)\{self.mcp.cancel\(\);self.agent_mcp.cancel\(\);\s*#\[cfg\(target_os="linux"\)\] self.write_terminal.cancel\(\);\s*\}/);
  assert.match(read('src-tauri/src/local_workspace_window.rs'),/bridge.cancel_mcp\(\)/);
  assert.ok((bridge.match(/bridge.cancel_mcp\(\)/g)||[]).length>=5);
 });

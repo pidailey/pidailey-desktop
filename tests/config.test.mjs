@@ -25,7 +25,7 @@ function filesUnder(path) {
 
 test('the packaged desktop window exposes no privileged remote capability', () => {
   assert.equal(config.app.withGlobalTauri, false);
-  const commands = ['local_workspace_state','native_login','native_logout','local_create_run','local_delete_run','local_review_details','local_approve_gate','local_review_stage','native_server_runs','native_cli','native_session_resume','native_session_remember','native_session_forget','native_mcp_start','native_mcp_status','native_mcp_decide','native_mcp_cancel','native_agent_mcp_prepare','native_agent_mcp_confirm','native_agent_mcp_status','native_agent_mcp_decide','native_agent_mcp_cancel'];
+  const commands = ['local_workspace_state','native_login','native_logout','local_create_run','local_delete_run','local_review_details','local_approve_gate','local_review_stage','local_retry_rejected','native_server_runs','native_server_framework_runs','native_server_lifecycle_prepare','native_server_lifecycle_confirm','native_server_lifecycle_cancel','native_cli','native_session_resume','native_session_remember','native_session_forget','native_cli_write_request','native_mcp_start','native_mcp_status','native_mcp_decide','native_mcp_cancel','native_agent_mcp_prepare','native_agent_mcp_confirm','native_agent_mcp_status','native_agent_mcp_decide','native_agent_mcp_cancel'];
   assert.deepEqual(config.app.security.capabilities, ['local-workspace']);
   assert.equal(filesUnder(join(root, 'src-tauri/capabilities')).length, 1);
   const local = json('src-tauri/capabilities/local-workspace.json');
@@ -55,7 +55,15 @@ test('the packaged desktop window exposes no privileged remote capability', () =
   const bridge=read('src-tauri/src/local_workspace_bridge.rs')+'\n'+read('src-tauri/src/local_mcp_pair.rs')+'\n'+read('src-tauri/src/local_agent_pair.rs');
   assert.deepEqual([...bridge.matchAll(/#\[tauri::command\]\s*pub async fn (\w+)/g)].map(m=>m[1]),commands);
   assert.equal((sources.match(/#\[tauri::command\]/g)??[]).length,commands.length);
-  assert.equal((bridge.match(/local_workspace_window::require_visible\(&window\)/g)??[]).length,commands.length);
+  // Native write consent rechecks visibility after the OS modal; every
+  // command still has its independent exact local-visible gate.
+  const commandBlocks=bridge.split(/#\[tauri::command\]\s*pub async fn /).slice(1);
+  assert.equal(commandBlocks.length,commands.length);
+  for(const block of commandBlocks){
+    const name=block.match(/^\w+/)[0];
+    const gates=(block.match(/local_workspace_window::require_visible\(&window\)/g)??[]).length;
+    assert.equal(gates,name==='native_cli_write_request'?2:1,name);
+  }
   assert.match(main,/\.invoke_handler\(tauri::generate_handler!/);
   assert.match(read('src-tauri/src/local_workspace_window.rs'),/url\.path\(\) == PAGE/);
   assert.match(read('src-tauri/src/local_workspace_window.rs'),/\.on_navigation\(exact_page\)/);

@@ -442,7 +442,297 @@ test('assigned agent pairing requires user scope confirmation and separate expli
    assert.match(ids['agent-pair-status'].textContent,/No active/);
  }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();Date.now=realNow;delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
 });
-
+test('generic Server framework is opt-in native capability, selected visible read-only list with exact flat command',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let state={...base,localAvailable:false};const calls=[];let release;
+ const list=pipeline=>({schema:1,mode:'server',pipeline,runs:[{run_id:pipeline+'-first',title:'UNTRUSTED_TITLE',can_delete:true}],freshness:{observed_at:'2026-12-31T05:00:00Z',stale:false},detail_available:false});
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push([command,structuredClone(args)]);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_server_runs')return {schema:1,mode:'server',pipeline:'video',runs:[],freshness:{observed_at:null,stale:true}};
+   if(command==='native_server_framework_runs'){
+      assert.deepEqual(Object.keys(args),['pipeline']);
+      if(args.pipeline==='projects')return new Promise(res=>{release=res;});
+      return list(args.pipeline);
+   }
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?generic-server');await turn();
+   const select=id=>ids.frameworks.children.find(x=>x.dataset.framework===id).emit('click');
+   await select('research');assert.match(ids['workspace-notice'].textContent,/Local execution is not enabled/);
+   assert.equal(calls.some(([name])=>name==='native_server_framework_runs'),false);
+   await ids['mode-server'].emit('click');await turn();
+   assert.match(ids['workspace-notice'].textContent,/Native server view is not enabled/);
+   assert.equal(calls.some(([name])=>name==='native_server_framework_runs'),false);
+   state={...state,serverFrameworkListAvailable:true};await ids.refresh.emit('click');await turn();
+   assert.deepEqual(calls.at(-1),['native_server_framework_runs',{pipeline:'research'}]);
+   assert.match(ids['run-list'].textContent,/research-first/);assert.doesNotMatch(ids['run-list'].textContent,/UNTRUSTED_TITLE|Revision|steps/);
+   assert.match(ids['workspace-notice'].textContent,/Read-only list. Run details and server actions are not available/);
+   assert.equal(ids['run-list'].querySelectorAll('button').length,0);assert.equal(ids['create-run'].disabled,true);
+   // Switching pipeline or mode never merges a delayed result into another view.
+   await select('projects');await turn();assert.equal(typeof release,'function');
+   await select('software');await turn();assert.match(ids['run-list'].textContent,/software-first/);
+   release(list('projects'));await turn();assert.doesNotMatch(ids['run-list'].textContent,/projects-first/);
+   await ids['mode-local'].emit('click');assert.equal(ids['run-list'].textContent,'');
+   const count=calls.filter(([name])=>name==='native_server_framework_runs').length;
+   await ids.refresh.emit('click');await turn();assert.equal(calls.filter(([name])=>name==='native_server_framework_runs').length,count);
+   await ids['mode-server'].emit('click');await turn();assert.match(ids['run-list'].textContent,/software-first/);
+   doc.visibilityState='hidden';doc.listeners.visibilitychange();assert.equal(ids['run-list'].textContent,'');
+   const hiddenCount=calls.length;await ids.refresh.emit('click');await turn();assert.equal(calls.length,hiddenCount);
+   doc.visibilityState='visible';await select('video');await turn();assert.equal(calls.at(-1)[0],'native_server_runs');
+   assert.match(ids['workspace-notice'].textContent,/Stale server snapshot/);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('generic active denial and invalid pipeline response scrub prior private list and leave auth verification required',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const row={scope:'local_only',mode:'local',runId:'local-private',graph:'video-v8-topic',runType:'original',title:'Private run',status:'local_pending',runInstance:'one',revision:1,canDelete:false};
+ const state={...base,serverFrameworkListAvailable:true,runs:[row]};let response='valid';const calls=[];
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push(command);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_server_framework_runs'){
+     if(response==='deny')throw Error('private backend detail');
+     return {schema:1,mode:'server',pipeline:response==='valid'?args.pipeline:'other',runs:[{run_id:'private-server'}],freshness:{observed_at:'2026-12-31T05:00:00Z',stale:false},detail_available:false};
+   }
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?generic-denials');await turn();
+   const select=()=>ids.frameworks.children.find(x=>x.dataset.framework==='research').emit('click');
+   await select();await ids['mode-server'].emit('click');await turn();assert.match(ids['run-list'].textContent,/private-server/);
+   response='deny';await ids.refresh.emit('click');await turn();
+   assert.equal(ids.workspace.hidden,true);assert.equal(ids['run-list'].textContent,'');assert.equal(ids['account-name'].textContent,'');
+   assert.doesNotMatch(ids['auth-detail'].textContent,/private backend detail/);
+   await ids['auth-refresh'].emit('click');await turn();assert.equal(ids.workspace.hidden,false);assert.match(ids['run-list'].textContent,/Private run/);
+   response='wrong';await select();await ids['mode-server'].emit('click');await turn();
+   assert.equal(ids.workspace.hidden,true);assert.equal(ids['run-list'].textContent,'');assert.equal(calls.filter(x=>x==='native_server_framework_runs').length,3);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('bundled rejected-stage retry is explicit, preserves exact identity and cannot retry stale or hidden attempt',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const action={stageId:'02-storyboard',expectedAttempt:2};
+ const run={scope:'local_only',mode:'local',runId:'local-rejected',graph:'video-v8-topic',runType:'original',title:'Rejected stage',status:'local_pending',runInstance:'retry-instance',revision:5,canDelete:false,retryActions:[action]};
+ let state={...base,retryAvailable:true,runs:[run]},fail=false;const calls=[];
+ const target={runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:5,...action,confirmed:true};
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+    calls.push([command,structuredClone(args)]);
+    if(command==='local_workspace_state')return structuredClone(state);
+    if(command==='local_retry_rejected'){
+      assert.deepEqual(args,{request:target});
+      if(fail)throw Error('private worker error');
+      state={...state,runs:[{...run,revision:6,retryActions:[]}]};
+      return {scope:'local_only',mode:'local',runId:run.runId,graph:run.graph,runInstance:run.runInstance,stageId:action.stageId,attempt:3,revision:6,status:'assigned',artifactsRetained:true};
+    }
+    throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?retry-explicit');await turn();
+   const open=()=>ids['run-list'].querySelectorAll('button')[0].emit('click');
+   await open();assert.equal(ids['retry-dialog'].open,true);assert.match(ids['retry-attempt'].textContent,/attempt 2.*attempt 3/);
+   assert.equal(ids['retry-submit'].disabled,true);await ids['retry-submit'].emit('click');
+   assert.equal(calls.some(([name])=>name==='local_retry_rejected'),false);
+   ids['retry-confirm'].checked=true;await ids['retry-confirm'].emit('change');assert.equal(ids['retry-submit'].disabled,false);
+   await ids['retry-submit'].emit('click');assert.equal(ids['retry-dialog'].open,false);
+   assert.match(ids['workspace-notice'].textContent,/Local attempt 3 confirmed. Previous evidence retained/);
+   assert.equal(ids['run-list'].querySelectorAll('button').length,0);
+   state={...base,retryAvailable:true,sessionGeneration:2,runs:[run]};await ids.refresh.emit('click');
+   await open();ids['retry-confirm'].checked=true;await ids['retry-confirm'].emit('change');
+   state={...state,runs:[{...run,revision:7}]};await ids.refresh.emit('click');
+   assert.equal(ids['retry-dialog'].open,false);await ids['retry-submit'].emit('click');
+   assert.equal(calls.filter(([name])=>name==='local_retry_rejected').length,1);
+   state={...state,runs:[run]};await ids.refresh.emit('click');await open();
+   ids['retry-confirm'].checked=true;doc.visibilityState='hidden';doc.listeners.visibilitychange();await ids['retry-submit'].emit('click');
+   assert.equal(ids['retry-dialog'].open,false);assert.equal(ids['retry-context'].textContent,'');assert.equal(calls.filter(([name])=>name==='local_retry_rejected').length,1);
+   doc.visibilityState='visible';await ids.refresh.emit('click');await open();
+   fail=true;ids['retry-confirm'].checked=true;await ids['retry-confirm'].emit('change');await ids['retry-submit'].emit('click');
+   assert.equal(ids['retry-dialog'].open,true);assert.match(ids['retry-error'].textContent,/could not be verified/);assert.doesNotMatch(ids['retry-error'].textContent,/private worker error/);
+   await ids['retry-submit'].emit('click');assert.equal(calls.filter(([name])=>name==='local_retry_rejected').length,2);
+   await ids['retry-cancel'].emit('click');state={...state,account:{...state.account,role:'Read only'}};await ids.refresh.emit('click');
+   assert.equal(ids['run-list'].querySelectorAll('button').length,0);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('ordinary SDK icon remains read-only; explicit Local Full write button requests native consent only once',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let state={...base,cliWriteAvailable:true},release;const calls=[];
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push([command,structuredClone(args)]);assert.deepEqual(args,{});
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_cli')return {opened:true,scope:'local_read'};
+   if(command==='native_cli_write_request')return new Promise(res=>{release=res;});
+   if(command==='native_server_runs')return {schema:1,mode:'server',pipeline:'video',runs:[],freshness:{observed_at:null,stale:true}};
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?sdk-write');await turn();
+   assert.equal(ids['native-cli'].hidden,false);assert.equal(ids['native-cli-write'].hidden,false);
+   await ids['native-cli'].emit('click');assert.equal(calls.some(([name])=>name==='native_cli_write_request'),false);
+   assert.match(ids['workspace-notice'].textContent,/Read-only Local SDK/);
+   // A click is merely a native permission request. The modal response, not
+   // a renderer flag, controls whether a temporary write session exists.
+   const pending=ids['native-cli-write'].emit('click');await turn();
+   assert.match(ids['workspace-notice'].textContent,/native dialog/);
+   await ids['native-cli-write'].emit('click');assert.equal(calls.filter(([name])=>name==='native_cli_write_request').length,1);
+   release({opened:false,scope:'local_write',cancelled:true});await pending;await turn();
+   assert.match(ids['workspace-notice'].textContent,/cancelled. No write session/);
+   await ids['mode-server'].emit('click');await turn();assert.equal(ids['native-cli-write'].hidden,true);
+   await ids['native-cli-write'].emit('click');assert.equal(calls.filter(([name])=>name==='native_cli_write_request').length,1);
+   await ids['mode-local'].emit('click');await ids.frameworks.children.find(x=>x.dataset.framework==='research').emit('click');
+   assert.equal(ids['native-cli-write'].hidden,true);
+   await ids.frameworks.children.find(x=>x.dataset.framework==='video').emit('click');
+   const allowed=ids['native-cli-write'].emit('click');await turn();
+   state={...state,cliWriteAvailable:false};release({opened:true,scope:'local_write'});await allowed;await turn();
+   assert.match(ids['workspace-notice'].textContent,/Temporary Local SDK write session opened/);
+   assert.equal(ids['native-cli-write'].hidden,true);assert.equal(ids['native-cli'].hidden,false);
+   state={...state,cliWriteAvailable:true,account:{...state.account,role:'Read only'}};await ids.refresh.emit('click');
+   assert.equal(ids['native-cli-write'].hidden,true);await ids['native-cli-write'].emit('click');
+   assert.equal(calls.filter(([name])=>name==='native_cli_write_request').length,2);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('write consent result arriving while hidden never causes hidden readback or stale success',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const state={...base,cliWriteAvailable:true};let release;const calls=[];
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push(command);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_cli_write_request')return new Promise(res=>{release=res;});
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?sdk-write-hidden');await turn();
+   const launch=ids['native-cli-write'].emit('click');await turn();assert.equal(typeof release,'function');
+   doc.visibilityState='hidden';doc.listeners.visibilitychange();release({opened:true,scope:'local_write'});await launch;await turn();
+   assert.deepEqual(calls,['local_workspace_state','native_cli_write_request']);
+   assert.equal(ids.workspace.hidden,true);assert.equal(ids['native-cli-write'].hidden,true);
+   assert.equal(ids['workspace-notice'].textContent,'');
+   await ids['native-cli-write'].emit('click');assert.equal(calls.length,2);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('Server Video creation has explicit public-safe prepare, exact reviewed intent and typed quote before single commit',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let state={...base,serverLifecycleAvailable:true},rows=[];const calls=[];
+ const intent={action:'create',pipeline:'video',run:'new-video',format:'short',topic:'A public story',brief:'',direction:'original'};
+ const reviewId='a'.repeat(21)+'A',head='b'.repeat(40),instance='c'.repeat(32),quote='Create video/new-video';
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push([command,structuredClone(args)]);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_server_runs')return {schema:1,mode:'server',pipeline:'video',runs:rows,freshness:{observed_at:'2026-12-31T10:00:00Z',stale:false}};
+   if(command==='native_server_lifecycle_prepare'){
+     assert.deepEqual(args,{request:intent});return {schema:1,reviewId,review:{action:'create',pipeline:'video',run:'new-video',expected_head:head,expected_revision:0,creation_instance:null},intent,quote,expiresIn:120,executionAuthorized:false};
+   }
+   if(command==='native_server_lifecycle_confirm'){
+     assert.deepEqual(args,{request:{reviewId,quote,confirmed:true,publicSafe:true}});
+     rows=[{run_id:'new-video',graph:'short-v7',revision:1,steps:GRAPHS['short-v7'].map(s=>({id:s.id,state:'pending',agent:null}))}];
+     return {schema:1,action:'create',pipeline:'video',run:'new-video',creation_instance:instance,revision:1,source_head:'d'.repeat(40),publication:'committed',execution_authorized:false,drive_pending:true};
+   }
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?server-create');await turn();
+   // Local create retains its path. Server create is enabled only on fresh selected list.
+   await ids['mode-server'].emit('click');await turn();assert.equal(ids['create-run'].disabled,false);
+   await ids['create-run'].emit('click');assert.equal(ids['server-lifecycle-dialog'].open,true);assert.equal(ids['create-dialog'].open,false);
+   ids['server-run-id'].value='new-video';ids['server-topic'].value='A public story';await ids['server-topic'].emit('input');
+   await ids['server-lifecycle-prepare'].emit('click');assert.equal(calls.some(([n])=>n==='native_server_lifecycle_prepare'),false);
+   ids['server-input-safe'].checked=true;await ids['server-input-safe'].emit('change');await ids['server-lifecycle-prepare'].emit('click');
+   assert.equal(ids['server-lifecycle-review'].hidden,false);assert.equal(ids['server-quote'].textContent,quote);assert.match(ids['server-reviewed-fields'].textContent,/A public story/);
+   assert.equal(ids['server-review-head'].textContent,head);assert.equal(ids['server-lifecycle-confirm'].disabled,true);
+   ids['server-confirm-check'].checked=true;ids['server-confirm-quote'].value=quote+' ';await ids['server-lifecycle-confirm'].emit('click');
+   assert.equal(calls.some(([n])=>n==='native_server_lifecycle_confirm'),false);
+   ids['server-confirm-quote'].value=quote;await ids['server-confirm-quote'].emit('input');assert.equal(ids['server-lifecycle-confirm'].disabled,false);
+   await ids['server-lifecycle-confirm'].emit('click');assert.equal(ids['server-lifecycle-dialog'].open,false);assert.match(ids['run-list'].textContent,/new-video/);
+   assert.match(ids['workspace-notice'].textContent,/Server run created. Storage setup pending. No agent dispatched/);
+   assert.equal(calls.filter(([n])=>n==='native_server_lifecycle_confirm').length,1);assert.equal(ids['server-quote'].textContent,'');
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('generic Server deletion is only eligibility check until native creator review; denial and exact typed cancel never commit',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let state={...base,serverFrameworkListAvailable:true,serverLifecycleAvailable:true},rows=[{run_id:'research-one'}],deny=true;const calls=[];
+ const intent={action:'delete',pipeline:'research',run:'research-one'},quote='Delete research/research-one',reviewId='d'.repeat(21)+'A',head='a'.repeat(40),instance='c'.repeat(32);
+ const reviewed={schema:1,reviewId,review:{action:'delete',pipeline:'research',run:'research-one',expected_head:head,expected_revision:4,creation_instance:instance},intent,quote,expiresIn:120,executionAuthorized:false};
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push([command,structuredClone(args)]);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_server_framework_runs')return {schema:1,mode:'server',pipeline:'research',runs:rows,freshness:{observed_at:'2026-12-31T10:00:00Z',stale:false},detail_available:false};
+   if(command==='native_server_lifecycle_prepare'){assert.deepEqual(args,{request:intent});if(deny)throw Error('private creator evidence');return reviewed;}
+   if(command==='native_server_lifecycle_cancel'){assert.deepEqual(args,{reviewId});return {cancelled:true};}
+   if(command==='native_server_lifecycle_confirm'){assert.deepEqual(args,{request:{reviewId,quote,confirmed:true,publicSafe:true}});rows=[];return {schema:1,action:'delete',pipeline:'research',run:'research-one',creation_instance:instance,revision:4,source_head:'e'.repeat(40),publication:'committed',execution_authorized:false,drive_pending:true};}
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?server-delete');await turn();
+   await ids.frameworks.children.find(x=>x.dataset.framework==='research').emit('click');await ids['mode-server'].emit('click');await turn();
+   const reviewButton=()=>ids['run-list'].querySelectorAll('button')[0];
+   assert.equal(reviewButton().textContent,'Review deletion');await reviewButton().emit('click');
+   assert.equal(ids['server-lifecycle-confirm'].hidden,true);assert.match(ids['server-lifecycle-status'].textContent,/eligibility could not be verified/);
+   assert.doesNotMatch(ids['server-lifecycle-status'].textContent,/private creator evidence/);
+   await ids['server-lifecycle-confirm'].emit('click');assert.equal(calls.some(([n])=>n==='native_server_lifecycle_confirm'),false);
+   await ids['server-lifecycle-cancel'].emit('click');deny=false;
+   await reviewButton().emit('click');
+   assert.match(ids['server-lifecycle-status'].textContent,/creator eligibility.*verified/);assert.equal(ids['server-review-instance'].textContent,instance);
+   await ids['server-lifecycle-cancel'].emit('click');await turn();assert.equal(calls.filter(([n])=>n==='native_server_lifecycle_cancel').length,1);
+   assert.equal(calls.some(([n])=>n==='native_server_lifecycle_confirm'),false);
+   await reviewButton().emit('click');ids['server-confirm-check'].checked=true;ids['server-confirm-quote'].value=quote;
+   await ids['server-lifecycle-confirm'].emit('click');
+   assert.equal(ids['server-lifecycle-dialog'].open,false);assert.match(ids['workspace-notice'].textContent,/Server run deleted. Managed storage cleanup pending/);
+   assert.equal(ids['run-list'].querySelectorAll('button').length,0);assert.equal(calls.filter(([n])=>n==='native_server_lifecycle_confirm').length,1);
+   state={...state,account:{...state.account,role:'Read only'}};rows=[{run_id:'research-one'}];await ids.refresh.emit('click');await turn();
+   // Role generation changes reset mode; re-select Server with read-only capability.
+   await ids.frameworks.children.find(x=>x.dataset.framework==='research').emit('click');await ids['mode-server'].emit('click');await turn();
+   assert.equal(ids['create-run'].disabled,true);assert.equal(ids['run-list'].querySelectorAll('button').length,0);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('generic Server creation sends exact pinned inputs and never retries unconfirmed commit outcome',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const state={...base,serverFrameworkListAvailable:true,serverLifecycleAvailable:true,localAvailable:false};let rows=[];const calls=[];
+ const intent={action:'create',pipeline:'e-commerce',run:'public-store',objective:'Public objective',inputs:{brief:'Public brief',constraints:'Public constraints','shopify-store':'store.example'}};
+ const quote='Create e-commerce/public-store',reviewId='e'.repeat(21)+'A';
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push([command,structuredClone(args)]);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_server_framework_runs')return {schema:1,mode:'server',pipeline:'e-commerce',runs:rows,freshness:{observed_at:'2026-12-31T10:00:00Z',stale:false},detail_available:false};
+   if(command==='native_server_lifecycle_prepare'){assert.deepEqual(args,{request:intent});return {schema:1,reviewId,review:{action:'create',pipeline:'e-commerce',run:'public-store',expected_head:'a'.repeat(40),expected_revision:0,creation_instance:null},intent,quote,expiresIn:120,executionAuthorized:false};}
+   if(command==='native_server_lifecycle_confirm'){rows=[{run_id:'public-store'}];throw Error('uncertain provider result');}
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?generic-server-create');await turn();
+   await ids.frameworks.children.find(x=>x.dataset.framework==='e-commerce').emit('click');await ids['mode-server'].emit('click');await turn();
+   await ids['create-run'].emit('click');assert.equal(ids['server-video-fields'].hidden,true);
+   ids['server-run-id'].value='public-store';
+   for(const wrapper of ids['server-generic-fields'].children){const input=wrapper.children[1];const values={'server-generic-objective':'Public objective','server-generic-brief':'Public brief','server-generic-constraints':'Public constraints','server-generic-shopify-store':'store.example'};input.value=values[input.id];await input.emit('input');}
+   ids['server-input-safe'].checked=true;await ids['server-input-safe'].emit('change');await ids['server-lifecycle-prepare'].emit('click');
+   assert.match(ids['server-reviewed-fields'].textContent,/store.example/);
+   ids['server-confirm-check'].checked=true;ids['server-confirm-quote'].value=quote;await ids['server-lifecycle-confirm'].emit('click');
+   assert.equal(ids['server-lifecycle-dialog'].open,false);assert.match(ids['run-list'].textContent,/public-store/);
+   assert.match(ids['workspace-notice'].textContent,/could not be verified/);assert.doesNotMatch(ids['workspace-notice'].textContent,/Server run created/);
+   assert.equal(ids['create-run'].disabled,true);await ids['create-run'].emit('click');await ids['server-lifecycle-confirm'].emit('click');
+   assert.equal(calls.filter(([n])=>n==='native_server_lifecycle_confirm').length,1);
+   await ids.refresh.emit('click');await turn();assert.equal(ids['create-run'].disabled,false);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('late native delete review after hidden view is scrubbed and cannot be confirmed or cancelled in background',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const state={...base,serverFrameworkListAvailable:true,serverLifecycleAvailable:true};let release;const calls=[];
+ const intent={action:'delete',pipeline:'research',run:'selected-run'};
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push(command);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_server_framework_runs')return {schema:1,mode:'server',pipeline:'research',runs:[{run_id:'selected-run'}],freshness:{observed_at:'2026-12-31T10:00:00Z',stale:false},detail_available:false};
+   if(command==='native_server_lifecycle_prepare')return new Promise(res=>{release=res;});
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?server-lifecycle-hidden');await turn();
+   await ids.frameworks.children.find(x=>x.dataset.framework==='research').emit('click');await ids['mode-server'].emit('click');await turn();
+   const pending=ids['run-list'].querySelectorAll('button')[0].emit('click');await turn();assert.equal(typeof release,'function');
+   doc.visibilityState='hidden';doc.listeners.visibilitychange();
+   release({schema:1,reviewId:'a'.repeat(21)+'A',review:{...intent,expected_head:'b'.repeat(40),expected_revision:4,creation_instance:'c'.repeat(32)},intent,quote:'Delete research/selected-run',expiresIn:120,executionAuthorized:false});await pending;await turn();
+   assert.equal(ids['server-lifecycle-dialog'].open,false);assert.equal(ids['server-quote'].textContent,'');assert.equal(ids['server-review-instance'].textContent,'');
+   await ids['server-lifecycle-confirm'].emit('click');await ids['server-lifecycle-cancel'].emit('click');await turn();
+   assert.equal(calls.filter(n=>n==='native_server_lifecycle_confirm'||n==='native_server_lifecycle_cancel').length,0);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
 test('Windows read-only MCP uses exact native verified transport and two explicit steps, copyable JSON only',async()=>{
  const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
  let state={...base,mcpTransport:'windows_pipe',mcpAvailable:false},pair={phase:'ended'};const calls=[];

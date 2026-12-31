@@ -8,3 +8,7 @@ src-tauri/local-runtime/** -text
 src-tauri/src/sdk_handoff_receiver.py -text
 scripts/windows-python-3.13.17.sha256 -text
 scripts/windows-python-3.13.17.sizes -text
+
+# Distinct native write receiver compiled as a sealed byte-exact script.
+src-tauri/src/sdk_handoff_write_receiver.py -text
+src-tauri/src/sdk_handoff_write_windows_receiver.py -text

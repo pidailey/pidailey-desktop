@@ -56,6 +56,11 @@ $unpacked = Join-Path $workspace 'unpacked'
 try {
   New-Item -ItemType Directory -Path (Join-Path $stage 'Assets') -Force | Out-Null
   Copy-Item -LiteralPath $binaryPath -Destination (Join-Path $stage 'Pidailey.exe')
+  # Windows Tauri resolves Resource to the directory containing the EXE.
+  # Do not rely on --no-bundle to place resources or copy target directories.
+  $verifyResources = Join-Path $PSScriptRoot 'verify-bundled-resources.py'
+  & python -B $verifyResources --platform windows --resource-root (Join-Path $root 'src-tauri') --copy-to $stage
+  if ($LASTEXITCODE -ne 0) { throw 'Store resource closure staging failed.' }
   & python $manifestScript --output (Join-Path $stage 'AppxManifest.xml')
   if ($LASTEXITCODE -ne 0) { throw 'Manifest generation failed.' }
 
@@ -91,6 +96,8 @@ try {
   $sourceHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $binaryPath).Hash
   $packagedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $unpacked 'Pidailey.exe')).Hash
   if ($sourceHash -ne $packagedHash) { throw 'Packaged executable differs.' }
+  & python -B $verifyResources --platform windows --resource-root $unpacked
+  if ($LASTEXITCODE -ne 0) { throw 'Store packaged resource closure differs.' }
   & python $manifestScript --verify (Join-Path $unpacked 'AppxManifest.xml')
   if ($LASTEXITCODE -ne 0) { throw 'Packaged manifest differs; review rather than publishing.' }
   foreach ($name in $assetSizes.Keys) {

@@ -516,6 +516,54 @@ def create_private_child(path):
         guard.open(str(path),directory=True,private=True,protected=True)
         guard.recheck()
 
+@contextmanager
+def prepare_retry_directory(old, next_attempt):
+    """Hold private same-volume parent, old and newly installed attempt handles.
+
+    Never replace/adopt a name. The intermediate name is deterministic so a
+    failed or uncertain preparation cannot be retried by ignoring its orphan.
+    MOVEFILE_WRITE_THROUGH requests a disk-completed rename; no copy across
+    volumes or delayed reboot behavior is allowed. This is not a distributed
+    atomic commit with SQLite or a power-loss guarantee on storage hardware.
+    """
+    if (sys.platform!="win32" or type(next_attempt) is not int or not 2<=next_attempt<=8
+            or old.name!=f"attempt-{next_attempt-1}"):
+        raise StoreError(ERROR)
+    parent=old.parent
+    final=parent/f"attempt-{next_attempt}"
+    preparing=parent/f"attempt-{next_attempt}.prepare"
+    api=API(); user=api.user_sid()
+    with PathGuard(api,user,str(final)) as guard:
+        for directory in (parent.parent,parent,old):
+            guard.open(str(directory),directory=True,private=True,protected=True)
+        def absent(path):
+            try:path.lstat()
+            except FileNotFoundError:return
+            raise StoreError(ERROR)
+        absent(final); absent(preparing)
+        api.make_private_directory(str(preparing),user)
+        # Hold and inspect preparing directory, then release only that leaf
+        # for the same-volume rename. The original and ancestor guards stay
+        # held. Hostile same-SID mutation is outside the threat boundary.
+        with PathGuard(api,user,str(preparing)) as source:
+            handle=source.open(str(preparing),directory=True,private=True,protected=True)
+            before=object_identity(api.info(handle),serial=source.serial,directory=True)
+            source.recheck()
+            if any(preparing.iterdir()):raise StoreError(ERROR)
+        guard.recheck()
+        move=api.kernel.MoveFileExW
+        move.restype=api.B;move.argtypes=[api.W,api.W,api.D]
+        if not move(str(preparing),str(final),0x8): # MOVEFILE_WRITE_THROUGH only
+            raise StoreError(ERROR)
+        new=guard.open(str(final),directory=True,private=True,protected=True)
+        if object_identity(api.info(new),serial=guard.serial,directory=True)!=before:
+            raise StoreError(ERROR)
+        absent(preparing)
+        if any(final.iterdir()):raise StoreError(ERROR)
+        guard.recheck()
+        yield guard
+        guard.recheck()
+
 def workspace_exists(path):
     """Read-only positive/absent check for exact native-selected path.
 

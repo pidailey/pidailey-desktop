@@ -31,7 +31,7 @@ test('old asynchronous scope and listener starts cannot survive cancel epoch',()
 });
 
 test('queued agent request rechecks cancel under auth lock and immediately before starting native worker',()=>{
- const s=read('local_workspace_bridge.rs'),body=s.slice(s.indexOf('pub(crate) fn agent_mcp_request'));
+ const s=read('local_workspace_bridge.rs'),start=s.indexOf('pub(crate) fn agent_mcp_request'),end=s.indexOf('\n}\n',start),body=s.slice(start,end);
  assert.match(body,/self.inner.lock\(/);
  assert.equal((body.match(/cancel.load\(Ordering::Acquire\)/g)||[]).length,4);
  assert.match(body,/if cancel.load\(Ordering::Acquire\)\|\|!grant.matches_principal\(&p\)/);

@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fmt, io::Read, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use zeroize::Zeroizing;
 use crate::desktop_session_vault::{self, GateLease, SavedSession};
+use crate::server_lifecycle::{self, Intent, ConfirmRequest, Pending as LifecyclePending, VisibilityFence};
 use std::path::{Path,PathBuf};
 
 const ORIGIN: &str = "https://workflow.pidailey.workers.dev";
@@ -19,11 +20,14 @@ const LOGOUT: &str = "/api/auth/desktop/logout";
 const SERVER_RUNS: &str = "/api/desktop/server-runs";
 const MAX_RESPONSE: u64 = 8192;
 const MAX_SERVER_RUNS_RESPONSE: u64 = 256 * 1024;
+const MAX_FRAMEWORK_LIST_RESPONSE: u64 = 16 * 1024;
+const LIFECYCLE_PREPARE:&str="/api/desktop/server-lifecycle/prepare";
+const LIFECYCLE_CONFIRM:&str="/api/desktop/server-lifecycle/confirm";
 const FRESH_FOR: Duration = Duration::from_secs(60);
 const MAX_SESSION_SECONDS: u64 = 8 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthError { Network, Unavailable, Invalid, NotSignedIn, Busy, PendingExpired, RateLimited, RevocationUnconfirmed, SavedSessionUnavailable, SavedLogoutUnconfirmed }
+pub enum AuthError { Network, Unavailable, Invalid, NotSignedIn, Busy, PendingExpired, RateLimited, RevocationUnconfirmed, SavedSessionUnavailable, SavedLogoutUnconfirmed, LifecycleReviewInvalid, LifecycleOutcomeUnconfirmed }
 impl fmt::Display for AuthError {
     fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
         f.write_str(match self {
@@ -36,7 +40,9 @@ impl fmt::Display for AuthError {
             Self::RateLimited=>"Too many sign-in attempts. Try again later.",
             Self::RevocationUnconfirmed=>"Signed out locally. Server revocation could not be confirmed.",
             Self::SavedSessionUnavailable=>"Secure saved sign-in is unavailable. Sign in normally or retry the saved sign-in.",
-            Self::SavedLogoutUnconfirmed=>"Signed out locally. Saved sign-in removal could not be confirmed; server logout may also be incomplete."
+            Self::SavedLogoutUnconfirmed=>"Signed out locally. Saved sign-in removal could not be confirmed; server logout may also be incomplete.",
+            Self::LifecycleReviewInvalid=>"The Server run review is unavailable or changed. Refresh and review again.",
+            Self::LifecycleOutcomeUnconfirmed=>"The Server run outcome could not be confirmed. Refresh before reviewing again."
         })
     }
 }
@@ -111,6 +117,65 @@ pub struct ServerFreshness {
     pub observed_at:Option<String>,
     pub stale:bool,
 }
+/// Native generic framework list is deliberately separate from Video. Every
+/// allowed selection maps to a complete immutable endpoint; never interpolate
+/// renderer text into a request path.
+fn framework_endpoint(pipeline:&str)->Option<&'static str>{
+    match pipeline {
+        "builder"=>Some("/api/desktop/server-framework/builder"),
+        "software"=>Some("/api/desktop/server-framework/software"),
+        "research"=>Some("/api/desktop/server-framework/research"),
+        "projects"=>Some("/api/desktop/server-framework/projects"),
+        "orchestration"=>Some("/api/desktop/server-framework/orchestration"),
+        "data-analysis"=>Some("/api/desktop/server-framework/data-analysis"),
+        "security"=>Some("/api/desktop/server-framework/security"),
+        "design"=>Some("/api/desktop/server-framework/design"),
+        "marketing"=>Some("/api/desktop/server-framework/marketing"),
+        "documents"=>Some("/api/desktop/server-framework/documents"),
+        "game-development"=>Some("/api/desktop/server-framework/game-development"),
+        "support"=>Some("/api/desktop/server-framework/support"),
+        "audio"=>Some("/api/desktop/server-framework/audio"),
+        "education"=>Some("/api/desktop/server-framework/education"),
+        "e-commerce"=>Some("/api/desktop/server-framework/e-commerce"),
+        _=>None,
+    }
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerFrameworkRuns {
+    pub schema:u8,
+    pub mode:String,
+    pub pipeline:String,
+    pub runs:Vec<ServerFrameworkRun>,
+    pub freshness:ServerFrameworkFreshness,
+    pub detail_available:bool,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerFrameworkRun {pub run_id:String}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerFrameworkFreshness {pub observed_at:String,pub stale:bool}
+impl ServerFrameworkRuns {
+    fn valid(&self,requested:&str,now:u64)->bool{
+        if self.schema!=1||self.mode!="server"||self.pipeline!=requested||framework_endpoint(requested).is_none()
+            ||self.runs.len()>100||self.detail_available||self.freshness.stale{return false}
+        let stamp=&self.freshness.observed_at;
+        if stamp.len()!=24||!stamp.is_ascii()||!stamp.ends_with('Z')||stamp.as_bytes()[19]!=b'.'{return false}
+        let Ok(parsed)=time::OffsetDateTime::parse(stamp,&time::format_description::well_known::Rfc3339) else{return false};
+        let Ok(epoch)=u64::try_from(parsed.unix_timestamp()) else{return false};
+        // Bound old or wildly future success responses. The auth clock already
+        // has a stricter skew guard; 120s accommodates ordinary transit/skew.
+        if epoch.abs_diff(now)>120{return false}
+        let mut used=HashSet::new();
+        self.runs.iter().all(|r|{
+            let id=r.run_id.as_str();let bytes=id.as_bytes();
+            !bytes.is_empty()&&bytes.len()<=64&&bytes.first().is_some_and(|c|c.is_ascii_lowercase()||c.is_ascii_digit())
+                &&bytes.iter().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||*c==b'-')
+                &&!matches!(id,"constructor"|"prototype"|"__proto__")&&used.insert(id)
+        })
+    }
+}
 impl ServerRuns {
     fn valid(&self)->bool{
         if self.schema!=1||self.mode!="server"||self.pipeline!="video"||self.runs.len()>100{return false}
@@ -143,7 +208,7 @@ struct StartReply { attempt:String, expires_in:u64 }
 struct ExchangeReply { token:String, account:AccountSnapshot, expires_in:u64, expires_at:u64 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StatusReply { account:AccountSnapshot, expires_in:u64, expires_at:u64 }
+struct StatusReply { account:AccountSnapshot, expires_in:u64, expires_at:u64, #[serde(default)] server_lifecycle_available:bool }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PendingReply { status:String }
@@ -162,6 +227,8 @@ pub struct DesktopAuth {
     vault_marker:Option<PathBuf>,
     remembered_revision:Option<u64>,
     restore_blocked:bool,
+    server_lifecycle_enabled:bool,
+    lifecycle_pending:Option<LifecyclePending>,
 }
 fn base64url_exact(s:&str,digits:usize,bytes:usize)->bool {
     let canonical_tail=match bytes {
@@ -209,12 +276,16 @@ impl DesktopAuth {
         let client=Client::builder().redirect(Policy::none()).connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15)).https_only(true)
             .build().map_err(|_|AuthError::Unavailable)?;
-        Ok(Self{client,attempt:None,session:None,verified:None,generation:0,vault_marker:None,remembered_revision:None,restore_blocked:false})
+        Ok(Self{client,attempt:None,session:None,verified:None,generation:0,vault_marker:None,remembered_revision:None,restore_blocked:false,server_lifecycle_enabled:false,lifecycle_pending:None})
     }
     fn bump(&mut self)->Result<(),AuthError> {
         self.generation=self.generation.checked_add(1).ok_or(AuthError::Invalid)?;
         Ok(())
     }
+    pub fn server_lifecycle_available(&self)->bool{
+        self.server_lifecycle_enabled&&self.snapshot().is_some_and(|a|a.status=="approved"&&a.access=="full")
+    }
+    fn clear_lifecycle(&mut self){self.server_lifecycle_enabled=false;self.lifecycle_pending=None;}
     pub fn has_pending(&self)->bool {self.attempt.as_ref().is_some_and(|a|Instant::now()<a.deadline)}
     pub fn snapshot(&self)->Option<&AccountSnapshot>{
         let session=self.session.as_ref()?;
@@ -276,7 +347,7 @@ impl DesktopAuth {
     pub fn restore_session(&mut self)->Result<Option<AccountSnapshot>,AuthError>{
         if self.session.is_some()||self.has_pending() {return Err(AuthError::Busy)}
         if self.restore_blocked{return Ok(None)}
-        self.attempt=None;self.verified=None;self.remembered_revision=None;
+        self.attempt=None;self.verified=None;self.remembered_revision=None;self.clear_lifecycle();
         let gate=self.vault_gate()?;
         let saved=match gate.restore(current_unix()?){
             Ok(Some(saved))=>saved,
@@ -292,6 +363,7 @@ impl DesktopAuth {
             },
             Err(error)=>return Err(error), // network outage: no authority; explicit retry only
         };
+        let capability=reply.server_lifecycle_available;
         let account=match validate_saved_status(&saved,reply){
             Ok(a)=>a,
             Err(error)=>{
@@ -304,6 +376,7 @@ impl DesktopAuth {
         self.remembered_revision=Some(account.revision);
         self.session=Some(Session{token:saved.bearer,account_id:saved.account_id,expires_at:saved.expires_at});
         self.verified=Some((account.clone(),Instant::now()));
+        self.server_lifecycle_enabled=capability&&account.status=="approved"&&account.access=="full";
         Ok(Some(account))
     }
     /// Disable future resume first, then remove only this native OS entry.
@@ -327,16 +400,17 @@ impl DesktopAuth {
         self.vault_gate()?.forget().map_err(|_|AuthError::SavedSessionUnavailable)
     }
     fn invalidate_session(&mut self)->Result<(),AuthError>{
-        self.session=None;self.verified=None;self.bump()?;
+        self.session=None;self.verified=None;self.clear_lifecycle();self.bump()?;
         self.clear_if_configured()
     }
     fn fetch_status(&self,token:&str)->Result<StatusReply,AuthError>{
-        let response=self.client.get(format!("{ORIGIN}{SESSION}")).bearer_auth(token).send().map_err(|_|AuthError::Network)?;
+        let response=self.client.get(format!("{ORIGIN}{SESSION}")).header("x-pidailey-desktop-features","server-lifecycle-v1").bearer_auth(token).send().map_err(|_|AuthError::Network)?;
         if response.status()!=StatusCode::OK{return Err(failure(response.status()))}
         parse(response)
     }
     pub fn start(&mut self)->Result<BrowserLogin,AuthError>{
         if self.session.is_some(){return Err(AuthError::Busy)}
+        self.clear_lifecycle();
         // A fresh browser sign-in supersedes a previous saved account. A
         // previously denied/missing gate never loads or reuses a token.
         if let Some(marker)=self.vault_marker.as_ref(){
@@ -400,7 +474,8 @@ impl DesktopAuth {
         Ok(LoginProgress::Verified(reply.account))
     }
     pub fn verify(&mut self)->Result<AccountSnapshot,AuthError>{
-        self.verified=None;
+        let mut prior=if self.server_lifecycle_available(){self.lifecycle_pending.take()}else{None};
+        self.clear_lifecycle();self.verified=None;
         let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
         if current_unix()? >= session.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
         let reply=match self.fetch_status(session.token.as_str()){
@@ -418,6 +493,8 @@ impl DesktopAuth {
         // A changed authoritative revision may continue in memory with the
         // current server grant, but never silently renew prior save consent.
         if self.remembered_revision.is_some_and(|old|old!=reply.account.revision){self.clear_if_configured()?;}
+        self.server_lifecycle_enabled=reply.server_lifecycle_available&&reply.account.status=="approved"&&reply.account.access=="full";
+        if self.server_lifecycle_enabled&&prior.as_ref().is_some_and(|p|p.valid_authority(&reply.account.account_id,reply.account.revision,self.generation,current_unix().unwrap_or(u64::MAX))){self.lifecycle_pending=prior.take();}
         self.verified=Some((reply.account.clone(),Instant::now()));
         Ok(reply.account)
     }
@@ -435,22 +512,103 @@ impl DesktopAuth {
         if current_unix()? >= session.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
         let response=match self.client.get(format!("{ORIGIN}{SERVER_RUNS}")).bearer_auth(session.token.as_str()).send(){
             Ok(r)=>r,
-            Err(_)=>{self.verified=None;return Err(AuthError::Network)}
+            Err(_)=>{self.verified=None;self.clear_lifecycle();return Err(AuthError::Network)}
         };
         if response.status()!=StatusCode::OK{
-            let status=response.status();self.verified=None;
+            let status=response.status();self.verified=None;self.clear_lifecycle();
             if status==StatusCode::UNAUTHORIZED{self.invalidate_session()?;}
             return Err(if status==StatusCode::FORBIDDEN {AuthError::NotSignedIn}else{failure(status)})
         }
         let runs:ServerRuns=match parse_bounded(response,MAX_SERVER_RUNS_RESPONSE){
             Ok(r)=>r,
-            Err(e)=>{self.verified=None;return Err(e)}
+            Err(e)=>{self.verified=None;self.clear_lifecycle();return Err(e)}
         };
-        if !runs.valid(){self.verified=None;return Err(AuthError::Invalid)}
+        if !runs.valid(){self.verified=None;self.clear_lifecycle();return Err(AuthError::Invalid)}
         Ok(runs)
     }
+    /// Fixed selected framework read, only from a currently verified approved
+    /// native session. The server independently fences the grant before/after.
+    /// No additional background checks or network fallback; errors invalidate
+    /// the current presentation, not expose partial list data.
+    pub fn get_server_framework_runs(&mut self,pipeline:&str)->Result<ServerFrameworkRuns,AuthError>{
+        let endpoint=framework_endpoint(pipeline).ok_or(AuthError::Invalid)?;
+        let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
+        if current_unix()? >= session.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
+        if !self.snapshot().is_some_and(AccountSnapshot::has_workspace_access){return Err(AuthError::NotSignedIn)}
+        let response=match self.client.get(format!("{ORIGIN}{endpoint}")).bearer_auth(session.token.as_str()).send(){
+            Ok(r)=>r,
+            Err(_)=>{self.verified=None;self.clear_lifecycle();return Err(AuthError::Network)}
+        };
+        if response.status()!=StatusCode::OK{
+            let status=response.status();self.verified=None;self.clear_lifecycle();
+            if status==StatusCode::UNAUTHORIZED{self.invalidate_session()?;}
+            return Err(if status==StatusCode::FORBIDDEN {AuthError::NotSignedIn}else{failure(status)})
+        }
+        let runs:ServerFrameworkRuns=match parse_bounded(response,MAX_FRAMEWORK_LIST_RESPONSE){
+            Ok(r)=>r,
+            Err(e)=>{self.verified=None;self.clear_lifecycle();return Err(e)}
+        };
+        let now=current_unix()?;
+        if !runs.valid(pipeline,now){self.verified=None;self.clear_lifecycle();return Err(AuthError::Invalid)}
+        if now>=self.session.as_ref().ok_or(AuthError::NotSignedIn)?.expires_at{
+            self.invalidate_session()?;return Err(AuthError::NotSignedIn)
+        }
+        if !self.snapshot().is_some_and(AccountSnapshot::has_workspace_access){self.verified=None;self.clear_lifecycle();return Err(AuthError::NotSignedIn)}
+        Ok(runs)
+    }
+    /// Fixed native read-only prepare. One short-lived, account-scoped native
+    /// review is kept in memory; no renderer receives the server HMAC.
+    pub fn prepare_server_lifecycle(&mut self,intent:Intent,fence:&VisibilityFence,epoch:u64)->Result<serde_json::Value,AuthError>{
+        self.lifecycle_pending=None;
+        if !intent.valid()||!self.server_lifecycle_available()||!fence.matches(epoch){return Err(AuthError::LifecycleReviewInvalid)}
+        let account=self.snapshot().cloned().ok_or(AuthError::NotSignedIn)?;
+        let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
+        let body=serde_json::to_string(&intent).map_err(|_|AuthError::LifecycleReviewInvalid)?;
+        if body.len()>131072{return Err(AuthError::LifecycleReviewInvalid)}
+        let response=match self.client.post(format!("{ORIGIN}{LIFECYCLE_PREPARE}")).bearer_auth(session.token.as_str()).header(reqwest::header::CONTENT_TYPE,"application/json").body(body).send(){
+            Ok(r)=>r,Err(_)=>{self.verified=None;self.clear_lifecycle();return Err(AuthError::Network)}
+        };
+        if response.status()!=StatusCode::OK{
+            if response.status()==StatusCode::UNAUTHORIZED{self.invalidate_session()?;}
+            return Err(AuthError::LifecycleReviewInvalid)
+        }
+        let reply:server_lifecycle::PrepareReply=parse(response).map_err(|_|AuthError::LifecycleReviewInvalid)?;
+        if !self.server_lifecycle_available()||!fence.matches(epoch){return Err(AuthError::LifecycleReviewInvalid)}
+        let mut nonce=[0u8;16];getrandom::fill(&mut nonce).map_err(|_|AuthError::Unavailable)?;
+        let pending=LifecyclePending::new(URL_SAFE_NO_PAD.encode(nonce),intent,reply,current_unix()?,account.account_id,account.revision,self.generation,epoch).ok_or(AuthError::LifecycleReviewInvalid)?;
+        if !pending.matches_visibility(fence,epoch){return Err(AuthError::LifecycleReviewInvalid)}
+        let view=pending.view();self.lifecycle_pending=Some(pending);Ok(view)
+    }
+    /// Native one-use confirmation consumes review before any possible send.
+    /// New exact account verification on user action (never background). An
+    /// uncertain mutation is reported, not automatically retried or redirected.
+    pub fn confirm_server_lifecycle(&mut self,request:ConfirmRequest,fence:&VisibilityFence,epoch:u64)->Result<server_lifecycle::CommitReply,AuthError>{
+        let pending=self.lifecycle_pending.take().ok_or(AuthError::LifecycleReviewInvalid)?;
+        if !self.server_lifecycle_available()||!pending.matches_visibility(fence,epoch){return Err(AuthError::LifecycleReviewInvalid)}
+        let body=pending.confirmed_body(&request).ok_or(AuthError::LifecycleReviewInvalid)?;
+        let account=self.verify()?;
+        if !self.server_lifecycle_available()||!pending.valid_authority(&account.account_id,account.revision,self.generation,current_unix()?)||!pending.matches_visibility(fence,epoch){return Err(AuthError::LifecycleReviewInvalid)}
+        let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
+        if !pending.matches_visibility(fence,epoch){return Err(AuthError::LifecycleReviewInvalid)}
+        let response=match self.client.post(format!("{ORIGIN}{LIFECYCLE_CONFIRM}")).bearer_auth(session.token.as_str()).header(reqwest::header::CONTENT_TYPE,"application/json").body(body.to_string()).send(){
+            Ok(r)=>r,Err(_)=>{self.verified=None;self.clear_lifecycle();return Err(AuthError::LifecycleOutcomeUnconfirmed)}
+        };
+        let status=response.status();
+        if status!=StatusCode::OK{
+            self.verified=None;self.clear_lifecycle();
+            if status==StatusCode::UNAUTHORIZED{self.invalidate_session()?;}
+            return Err(if matches!(status,StatusCode::BAD_REQUEST|StatusCode::FORBIDDEN|StatusCode::CONFLICT|StatusCode::UNAUTHORIZED){AuthError::LifecycleReviewInvalid}else{AuthError::LifecycleOutcomeUnconfirmed})
+        }
+        let reply:server_lifecycle::CommitReply=match parse(response){Ok(r)=>r,Err(_)=>{self.verified=None;self.clear_lifecycle();return Err(AuthError::LifecycleOutcomeUnconfirmed)}};
+        if !pending.validate_commit(&reply)||!self.server_lifecycle_available(){self.verified=None;self.clear_lifecycle();return Err(AuthError::LifecycleOutcomeUnconfirmed)}
+        Ok(reply)
+    }
+    pub fn discard_server_lifecycle_review(&mut self){self.lifecycle_pending=None;}
+    pub fn cancel_server_lifecycle(&mut self,id:&str)->bool{
+        if self.lifecycle_pending.as_ref().is_some_and(|p|p.matches_id(id)){self.lifecycle_pending=None;true}else{false}
+    }
     pub fn logout(&mut self)->Result<(),AuthError>{
-        self.attempt=None;self.verified=None;
+        self.attempt=None;self.verified=None;self.clear_lifecycle();
         let session=self.session.take();self.bump()?;
         // Deny+delete saved authority first; always attempt server revocation
         // even if the OS credential store is locked or unavailable.
@@ -489,6 +647,40 @@ mod tests {
         runs.runs[0].steps.swap(0,1);runs.mode="local".into();assert!(!runs.valid());runs.mode="server".into();
         runs.freshness.stale=false;assert!(!runs.valid());runs.freshness.stale=true;assert!(runs.valid());
     }
+    #[test]fn framework_endpoints_and_projection_are_closed(){
+        let ids=["builder","software","research","projects","orchestration","data-analysis","security","design","marketing","documents","game-development","support","audio","education","e-commerce"];
+        for id in ids {assert_eq!(framework_endpoint(id),Some(format!("/api/desktop/server-framework/{id}").as_str()));}
+        for bad in ["video","unknown","constructor","software/../research","%73oftware","software?x=1","SOFTWARE"] {assert!(framework_endpoint(bad).is_none());}
+        let stamp="2026-01-01T00:00:00.000Z";
+        let now=time::OffsetDateTime::parse(stamp,&time::format_description::well_known::Rfc3339).unwrap().unix_timestamp() as u64;
+        let value=json!({"schema":1,"mode":"server","pipeline":"research","runs":[{"run_id":"actual-run"}],"freshness":{"observed_at":stamp,"stale":false},"detail_available":false});
+        let check=|v:serde_json::Value|serde_json::from_value::<ServerFrameworkRuns>(v).is_ok_and(|x|x.valid("research",now));
+        assert!(check(value.clone()));
+        let mut x=value.clone();x["pipeline"]=json!("software");assert!(!check(x));
+        let mut x=value.clone();x["detail_available"]=json!(true);assert!(!check(x));
+        let mut x=value.clone();x["freshness"]["stale"]=json!(true);assert!(!check(x));
+        let mut x=value.clone();x["freshness"]["observed_at"]=json!("2025-01-01T00:00:00.000Z");assert!(!check(x));
+        let mut x=value.clone();x["runs"][0]["agent"]=json!("ChatGPT");assert!(!check(x));
+        for id in ["../x","Upper","constructor","prototype","bad_id",""]{let mut x=value.clone();x["runs"][0]["run_id"]=json!(id);assert!(!check(x));}
+        let mut x=value.clone();x["runs"]=json!([{"run_id":"x"},{"run_id":"x"}]);assert!(!check(x));
+        let mut x=value.clone();x["runs"]=json!((0..101).map(|i|json!({"run_id":format!("x{i}")})).collect::<Vec<_>>());assert!(!check(x));
+    }
+    #[test]fn lifecycle_capability_default_off_and_no_session_no_network(){
+        let mut auth=DesktopAuth::new().unwrap();assert!(!auth.server_lifecycle_available());
+        let i:Intent=serde_json::from_value(json!({"action":"delete","pipeline":"research","run":"native-demo"})).unwrap();
+        let fence=VisibilityFence::default();
+        assert!(matches!(auth.prepare_server_lifecycle(i,&fence,fence.capture().unwrap()),Err(AuthError::LifecycleReviewInvalid)));
+        assert!(!auth.cancel_server_lifecycle("unknown"));
+        let value=json!({"account":{"account_id":URL_SAFE_NO_PAD.encode([0;16]),"email":"test@example.test","status":"approved","access":"full","revision":1},"expires_in":300,"expires_at":500});
+        assert!(!serde_json::from_value::<StatusReply>(value.clone()).unwrap().server_lifecycle_available);
+        let mut with=value;with["server_lifecycle_available"]=json!(true);
+        assert!(serde_json::from_value::<StatusReply>(with).unwrap().server_lifecycle_available);
+    }
+    #[test]fn framework_selection_requires_current_verified_native_session(){
+        let mut auth=DesktopAuth::new().unwrap();
+        assert!(matches!(auth.get_server_framework_runs("research"),Err(AuthError::NotSignedIn)));
+        assert!(matches!(auth.get_server_framework_runs("research?x=1"),Err(AuthError::Invalid)));
+    }
     #[test]fn capability_and_resume_hint_are_not_authentication_and_do_no_creation(){
         let mut auth=DesktopAuth::new().unwrap();
         assert!(!auth.session_vault_supported());assert!(!auth.saved_resume_available());
@@ -507,7 +699,7 @@ mod tests {
             account_id:account_id.clone(),revision:7,expires_at:now+300};
         let reply=|id:String,revision:u64,expires_at:u64,access:&str|StatusReply{
             account:AccountSnapshot{account_id:id,email:"person@example.test".into(),status:"approved".into(),access:access.into(),revision},
-            expires_in:300,expires_at};
+            expires_in:300,expires_at,server_lifecycle_available:false};
         assert!(validate_saved_status(&saved,reply(account_id.clone(),7,now+300,"read_only")).unwrap().has_workspace_access());
         assert!(validate_saved_status(&saved,reply(account_id.clone(),8,now+300,"full")).is_err());
         assert!(validate_saved_status(&saved,reply(URL_SAFE_NO_PAD.encode([3u8;16]),7,now+300,"full")).is_err());
