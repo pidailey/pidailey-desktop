@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-const read=p=>readFileSync(new URL('../src-tauri/src/'+p,import.meta.url),'utf8');
+const read=p=>readFileSync(new URL('../src-tauri/src/'+p,import.meta.url),'utf8').replace(/\r\n/g,'\n');
 test('stale recovery accepts only exact provenance and exited owner plus refused connection',()=>{
  const s=read('desktop_mcp_socket_recovery.rs');
  for(const token of ['PIDAILEY_MCP_LEASE_V2','m.ctime()==self.ctime','m.ctime_nsec()==self.ctime_nsec','m.nlink()==1','previous_owner_gone()?','no_kernel_path(&self.socket)?','!refused(&self.socket)?','ErrorKind::ConnectionRefused','LOCK_EX|LOCK_NB','O_NOFOLLOW'])assert.ok(s.includes(token),token);
