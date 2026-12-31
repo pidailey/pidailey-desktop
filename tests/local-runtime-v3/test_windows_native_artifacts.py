@@ -6,6 +6,7 @@ only. No real account, actual media, upload or agent process execution.
 """
 from __future__ import annotations
 import dataclasses
+from contextlib import closing
 import hashlib
 import os
 from pathlib import Path
@@ -81,7 +82,7 @@ class WindowsNativeArtifacts(unittest.TestCase):
         return self.owner.status(self.run["run_id"])["stages"][0]["state"]
 
     def artifacts_count(self):
-        with sqlite3.connect(self.root/DB) as c:
+        with closing(sqlite3.connect(self.root/DB)) as c, c:
             return c.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
 
     def test_actual_positive_manifest_and_changed_review(self):

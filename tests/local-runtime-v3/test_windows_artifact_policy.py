@@ -2,6 +2,7 @@
 import hashlib
 from pathlib import Path, PureWindowsPath
 import time
+import tempfile
 import unittest
 
 from pidailey_mcp.artifacts import ArtifactError, CHUNK_BYTES, MAX_ARTIFACT_BYTES
@@ -62,12 +63,16 @@ class WindowsArtifactPolicy(unittest.TestCase):
 
     def test_invalid_scope_and_generic_store_still_disabled(self):
         self.assertFalse(artifacts.WINDOWS_DEVICE_VERIFIED)
-        self.assertEqual(_scope(Path("/private"),"local-clip","01-autoclip",1,"result.mp4"),Path("/private/workflow-runs/local-clip/01-autoclip/attempt-1"))
+        # The pure scope checker requires a fully absolute platform-native
+        # root; a drive-relative Windows Path("/private") must remain invalid.
+        private = Path(tempfile.gettempdir()).resolve() / "pidailey-policy-fixture"
+        self.assertTrue(private.is_absolute())
+        self.assertEqual(_scope(private,"local-clip","01-autoclip",1,"result.mp4"),private/"workflow-runs"/"local-clip"/"01-autoclip"/"attempt-1")
         for rid,sid,attempt,name in [("server-id","01-autoclip",1,"a"),("local-clip","../x",1,"a"),
                ("local-clip","01-autoclip",0,"a"),("local-clip","01-autoclip",1,"C:\\file"),
                ("local-clip","01-autoclip",1,"../file"),("local-clip","01-autoclip",1,"file:ads"),
                ("local-clip","01-autoclip",1,"CON.mp4")]:
-            with self.assertRaises(ArtifactError):_scope(Path("/private"),rid,sid,attempt,name)
+            with self.assertRaises(ArtifactError):_scope(private,rid,sid,attempt,name)
 
     def test_reparse_hardlink_wrong_volume_empty_or_oversize_before_read(self):
         bad=[FileInfo(ObjectInfo(SERIAL,99,0x400,1),5,10,20),

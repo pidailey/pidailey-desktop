@@ -7,6 +7,7 @@ physical target GUI, agent execution, or artifact review.
 """
 from __future__ import annotations
 import dataclasses
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -141,13 +142,13 @@ class WindowsNativeRuntime(unittest.TestCase):
             subprocess.run([icacls,str(self.root),"/remove:g","*S-1-5-32-545"],check=True,stdout=subprocess.DEVNULL)
         # Windows metadata lifecycle only; synthetic stage state proves deletion
         # denies active rows without claiming a real agent/claim operation.
-        with sqlite3.connect(self.root/DB) as c:
+        with closing(sqlite3.connect(self.root/DB)) as c, c:
             c.execute("UPDATE stages SET state='claimed' WHERE run_id=? AND id=?",("local-clip","01-autoclip"))
         current=self.call("status",{"run_id":"local-clip"})["result"]
         self.assertFalse(current["canDelete"])
         delete_args={"run_id":"local-clip","graph":"clip-v9","run_instance":run["runInstance"],"expected_revision":1}
         self.assertFalse(self.call("delete",delete_args)["ok"])
-        with sqlite3.connect(self.root/DB) as c:
+        with closing(sqlite3.connect(self.root/DB)) as c, c:
             c.execute("UPDATE stages SET state='rejected_local' WHERE run_id=? AND id=?",("local-clip","01-autoclip"))
         self.assertFalse(self.call("delete",delete_args,principal=self.principal(access="read_only"))["ok"])
         self.assertFalse(self.call("delete",{**delete_args,"expected_revision":2})["ok"])
