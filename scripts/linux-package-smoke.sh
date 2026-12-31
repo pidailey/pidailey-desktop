@@ -10,7 +10,9 @@ isolated() {
   [[ $(printf '%s\n' "$links" | cut -d: -f2 | tr -d ' ') == lo && -z "$v4" && -z "$v6" ]]
 }
 if [[ "${1:-}" == --inside ]]; then
-  [[ $# -eq 3 && $(id -u) != 0 ]]
+  [[ $# -eq 4 && $(id -u) != 0 ]]
+  mode=$4
+  [[ "$mode" == ordinary || "$mode" == bundled-local ]]
   isolated || { echo "Network isolation unavailable"; exit 1; }
   profile=$2; binary=$3
   [[ -d "$profile" && -x "$binary" ]]
@@ -33,20 +35,72 @@ if [[ "${1:-}" == --inside ]]; then
     sleep 1
   done
   xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id #'
-  "$binary" >"$profile/app.log" 2>&1 & app=$!
+  launch=("$binary")
+  title_pattern="^Pidailey .*Server"
+  if [[ "$mode" == bundled-local ]]; then
+    launch+=(--local-workspace-preview)
+    title_pattern="^Pidailey$"
+  fi
+  "${launch[@]}" >"$profile/app.log" 2>&1 & app=$!
   window=""
   for ((i=0;i<50;i++)); do
     kill -0 "$app" 2>/dev/null || { echo "App exited before visible window"; exit 1; }
-    window=$(xdotool search --onlyvisible --all --pid "$app" --name "^Pidailey .*Server" 2>/dev/null | head -n 1 || true)
+    # The splash and local window have the same title. A title-only check
+    # would falsely accept the splash. Require full-size mapped workspace.
+    while IFS= read -r candidate; do
+      [[ "$candidate" =~ ^[0-9]+$ ]] || continue
+      bounds=$(xwininfo -id "$candidate" 2>/dev/null) || continue
+      grep -q "Map State: IsViewable" <<<"$bounds" || continue
+      width=$(awk '/^[[:space:]]*Width:/ {print $2;exit}' <<<"$bounds")
+      height=$(awk '/^[[:space:]]*Height:/ {print $2;exit}' <<<"$bounds")
+      [[ "$width" =~ ^[0-9]+$ && "$height" =~ ^[0-9]+$ ]] || continue
+      if [[ "$mode" == bundled-local ]]; then
+        ((width>=900 && height>=600)) || continue
+      fi
+      window=$candidate; break
+    done < <(xdotool search --onlyvisible --all --pid "$app" --name "$title_pattern" 2>/dev/null || true)
     [[ -n "$window" ]] && break
     sleep 1
   done
   [[ -n "$window" ]] || { echo "No visible main app window"; exit 1; }
   xwininfo -id "$window" | grep -q "Map State: IsViewable"
-  echo "Visible main Pidailey X11 window verified (no content/auth assertion)"
+  if [[ "$mode" == bundled-local ]]; then
+    # Verify the actual rendered local sign-in screen, not just the native
+    # title or static HTML. This is a completely fresh unprivileged home,
+    # inside a network namespace without any non-loopback interfaces.
+    # No credentials, approval link, or native IPC test injection is used.
+    rendered=0
+    for ((i=0;i<8;i++)); do
+      kill -0 "$app" 2>/dev/null || exit 1
+      if timeout 5s import -window "$window" "$profile/workspace.png" 2>/dev/null; then
+        caption=$(timeout 10s tesseract "$profile/workspace.png" stdout --psm 11 2>/dev/null || true)
+        normalized=$(printf '%s' "$caption" | tr '\n' ' ' | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ')
+        if grep -Fq 'sign in to pidailey' <<<"$normalized" &&
+           grep -Fq 'authenticate securely in your browser' <<<"$normalized" &&
+           ! grep -Eq 'local runs|create run|server workspace|verify your session' <<<"$normalized"; then
+          rendered=1;break
+        fi
+      fi
+      sleep 1
+    done
+    [[ "$rendered" == 1 ]] || { echo "Signed-out bundled workspace marker was not rendered"; exit 1; }
+    # No ordinary remote window or surviving splash may be visible.
+    mapfile -t windows < <(xdotool search --onlyvisible --all --pid "$app" --name "^Pidailey" 2>/dev/null || true)
+    [[ ${#windows[@]} -eq 1 && "${windows[0]}" == "$window" ]] || { echo "Unexpected app window(s)"; exit 1; }
+    isolated
+    echo "Rendered offline bundled workspace: signed-out screen, no visible run actions"
+  else
+    echo "Visible main Pidailey X11 window verified (no content/auth assertion)"
+  fi
   timeout 8s xdotool windowactivate --sync "$window"
   [[ $(xdotool getactivewindow) == "$window" ]]
-  xdotool key --clearmodifiers ctrl+q
+  if [[ "$mode" == bundled-local ]]; then
+    # Window's normal WM close is required to close the standalone preview.
+    # Do not kill/terminate to satisfy the graceful-exit assertion.
+    xdotool key --clearmodifiers alt+F4
+  else
+    xdotool key --clearmodifiers ctrl+q
+  fi
   for ((i=0;i<15;i++)); do
     if ! kill -0 "$app" 2>/dev/null; then
       wait "$app"; app=0
@@ -57,7 +111,12 @@ if [[ "${1:-}" == --inside ]]; then
   done
   echo "Quit did not complete"; exit 1
 fi
-[[ $# -eq 1 && -f "$1" && "$1" == *.deb ]] || exit 2
+[[ $# -ge 1 && $# -le 2 && -f "$1" && "$1" == *.deb ]] || exit 2
+mode=${2:-ordinary}
+[[ "$mode" == ordinary || "$mode" == bundled-local ]] || exit 2
+if [[ "$mode" == bundled-local ]]; then
+  command -v import >/dev/null && command -v tesseract >/dev/null || exit 2
+fi
 deb=$(realpath "$1"); script=$(realpath "$0")
 [[ $(dpkg-deb --field "$deb" Architecture) == amd64 ]]
 package=$(dpkg-deb --field "$deb" Package)
@@ -117,12 +176,12 @@ created=1
 sudo -n install -d -m 700 -o "$smoke_user" -g "$smoke_user" "$profile"
 sudo -n install -d -m 700 -o "$smoke_user" -g "$smoke_user" "$profile"/{home,config,cache,data,state,runtime}
 sudo -n install -m 700 -o "$smoke_user" -g "$smoke_user" "$script" "$profile/smoke.sh"
-timeout --kill-after=10s 110s sudo -n unshare --net -- bash -c '
+timeout --kill-after=10s 240s sudo -n unshare --net -- bash -c '
  set -euo pipefail
  links=$(ip -o link show) || exit 1
  v4=$(ip -4 route show default) || exit 1
  v6=$(ip -6 route show default) || exit 1
  [[ $(printf "%s\n" "$links" | cut -d: -f2 | tr -d " ") == lo && -z "$v4" && -z "$v6" ]] || exit 1
  cd /tmp
- exec runuser -u "$1" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 USER="$1" LOGNAME="$1" GITHUB_ACTIONS=true RUNNER_OS=Linux HOME="$2/home" XDG_CONFIG_HOME="$2/config" XDG_CACHE_HOME="$2/cache" XDG_DATA_HOME="$2/data" XDG_STATE_HOME="$2/state" XDG_RUNTIME_DIR="$2/runtime" GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" bash "$2/smoke.sh" --inside "$2" "$3"
-' _ "$smoke_user" "$profile" "$binary"
+ exec runuser -u "$1" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 USER="$1" LOGNAME="$1" GITHUB_ACTIONS=true RUNNER_OS=Linux HOME="$2/home" XDG_CONFIG_HOME="$2/config" XDG_CACHE_HOME="$2/cache" XDG_DATA_HOME="$2/data" XDG_STATE_HOME="$2/state" XDG_RUNTIME_DIR="$2/runtime" GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" bash "$2/smoke.sh" --inside "$2" "$3" "$4"
+' _ "$smoke_user" "$profile" "$binary" "$mode"

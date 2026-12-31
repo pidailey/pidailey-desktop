@@ -11,11 +11,22 @@
     "allow-native-logout",
     "allow-local-create-run",
     "allow-local-delete-run",
+    "allow-local-review-details",
+    "allow-local-approve-gate",
+    "allow-local-review-stage",
     "allow-native-server-runs",
     "allow-native-cli",
+    "allow-native-session-resume",
+    "allow-native-session-remember",
+    "allow-native-session-forget",
     "allow-native-mcp-start",
     "allow-native-mcp-status",
     "allow-native-mcp-decide",
-    "allow-native-mcp-cancel"
+    "allow-native-mcp-cancel",
+    "allow-native-agent-mcp-prepare",
+    "allow-native-agent-mcp-confirm",
+    "allow-native-agent-mcp-status",
+    "allow-native-agent-mcp-decide",
+    "allow-native-agent-mcp-cancel"
   ]
 }

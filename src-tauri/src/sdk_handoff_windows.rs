@@ -13,6 +13,8 @@ use std::{
 type Handle = *mut c_void;
 type Bool = i32;
 const HANDLE_FLAG_INHERIT: u32 = 1;
+const DUPLICATE_SAME_ACCESS: u32 = 2;
+const MAX_BOOTSTRAP: usize = 256;
 const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x00020002;
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x00080000;
 const CREATE_NEW_CONSOLE: u32 = 0x00000010;
@@ -55,6 +57,7 @@ struct TokenUser { user: SidAttributes }
 extern "system" {
     fn CreatePipe(read: *mut Handle, write: *mut Handle, attributes: *mut SecurityAttributes, size: u32) -> Bool;
     fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> Bool;
+    fn DuplicateHandle(source_process: Handle, source: Handle, target_process: Handle, target: *mut Handle, desired_access: u32, inherit: Bool, options: u32) -> Bool;
     fn GetHandleInformation(handle: Handle, flags: *mut u32) -> Bool;
     fn InitializeProcThreadAttributeList(list: *mut c_void, count: u32, flags: u32, size: *mut usize) -> Bool;
     fn UpdateProcThreadAttribute(list: *mut c_void, flags: u32, attribute: usize, value: *mut c_void, size: usize, previous: *mut c_void, returned_size: *mut usize) -> Bool;
@@ -90,8 +93,8 @@ fn own(handle: Handle) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle.cast()) })
 }
 fn make_pipe() -> io::Result<(OwnedHandle,OwnedHandle)> {
-    // Create non-inheritable endpoints. Only the two intended child ends
-    // become inheritable immediately before restricted CreateProcess.
+    // Create non-inheritable endpoints. Only the metadata-only bootstrap
+    // read end is temporarily inheritable for restricted CreateProcess.
     let mut attributes=SecurityAttributes{length:mem::size_of::<SecurityAttributes>() as u32,descriptor:ptr::null_mut(),inherit:0};
     let(mut read, mut write)=(ptr::null_mut(),ptr::null_mut());
     if unsafe{CreatePipe(&mut read,&mut write,&mut attributes,65536)}==0 {return Err(failed())}
@@ -107,7 +110,7 @@ fn inheritable(handle:&OwnedHandle, value:bool)->io::Result<()> {
 
 struct AttributeList { storage: Vec<usize> }
 impl AttributeList {
-    fn new(handles:&mut[Handle;2])->io::Result<Self> {
+    fn new(handles:&mut[Handle;1])->io::Result<Self> {
         let mut bytes=0usize;
         if unsafe{InitializeProcThreadAttributeList(ptr::null_mut(),1,0,&mut bytes)} != 0 || bytes==0 || bytes>65536 {return Err(failed())}
         let words=bytes.div_ceil(mem::size_of::<usize>());
@@ -171,12 +174,13 @@ fn quote_arg(out:&mut Vec<u16>, value:&OsStr)->io::Result<()> {
     }
     out.extend(std::iter::repeat_n(92,2*slash));out.push(34);Ok(())
 }
-fn command_line(python:&Path, read:&OwnedHandle, write:&OwnedHandle)->io::Result<Vec<u16>> {
-    // Only public, compiled-in receiver source and OS-local descriptive
-    // handle numbers, never native bearer or any caller-controlled operation.
-    let read_value=(raw(read) as usize).to_string();let write_value=(raw(write) as usize).to_string();
+fn command_line(python:&Path, bootstrap:&OwnedHandle)->io::Result<Vec<u16>> {
+    // Only public compiled receiver text and local bootstrap descriptor
+    // metadata; the actual authenticated data endpoints are never passed
+    // via argv or inherited globally.
+    let boot_value=(raw(bootstrap) as usize).to_string();
     let parent_pid=unsafe{GetCurrentProcessId()}.to_string();let parent_time=parent_created()?.to_string();
-    let args=[python.as_os_str(),OsStr::new("-I"),OsStr::new("-B"),OsStr::new("-c"),OsStr::new(RECEIVER),OsStr::new("--desktop-handoff-windows"),OsStr::new(&read_value),OsStr::new(&write_value),OsStr::new(&parent_pid),OsStr::new(&parent_time)];
+    let args=[python.as_os_str(),OsStr::new("-I"),OsStr::new("-B"),OsStr::new("-c"),OsStr::new(RECEIVER),OsStr::new("--desktop-handoff-windows-bootstrap"),OsStr::new(&boot_value),OsStr::new(&parent_pid),OsStr::new(&parent_time)];
     let mut out=Vec::new();
     for (i,arg) in args.iter().enumerate(){if i>0{out.push(32)}quote_arg(&mut out,arg)?;}
     out.push(0);
@@ -204,17 +208,54 @@ fn wide_path(path:&Path)->io::Result<Vec<u16>>{
 
 struct Child{process:Arc<OwnedHandle>,thread:OwnedHandle,pid:u32}
 impl Drop for Child{fn drop(&mut self){if unsafe{WaitForSingleObject(raw(&self.process),250)}!=WAIT_OBJECT_0{unsafe{TerminateProcess(raw(&self.process),1);WaitForSingleObject(raw(&self.process),5000);}}}}
-fn create_child(python:&Path,read:OwnedHandle,write:OwnedHandle)->io::Result<Child>{
+/// Duplicate only a non-inheritable local pipe endpoint into the exact
+/// suspended child. The returned number is meaningful ONLY in that process;
+/// never wrap it in OwnedHandle or close it from the parent process table.
+fn duplicate_into_child(source:&OwnedHandle,child:&Child)->io::Result<usize>{
+    let mut flags=0u32;
+    if unsafe{GetHandleInformation(raw(source),&mut flags)}==0||flags&HANDLE_FLAG_INHERIT!=0{return Err(failed())}
+    let mut remote=ptr::null_mut();
+    if unsafe{DuplicateHandle(GetCurrentProcess(),raw(source),raw(&child.process),&mut remote,0,0,DUPLICATE_SAME_ACCESS)}==0||remote.is_null()||remote as isize==-1{return Err(failed())}
+    Ok(remote as usize)
+}
+fn bootstrap_packet(pid:u32,read:usize,write:usize,boot:usize)->io::Result<Vec<u8>>{
+    if pid==0||read<4||write<4||read==write||read==boot||write==boot||read==usize::MAX||write==usize::MAX{return Err(failed())}
+    let mut packet=serde_json::to_vec(&json!({"v":1,"pid":pid,"read":read,"write":write})).map_err(|_|failed())?;
+    packet.push(b'\n');if packet.len()>MAX_BOOTSTRAP{return Err(failed())}Ok(packet)
+}
+struct PreparedChild{child:Child,bootstrap_write:OwnedHandle,packet:Vec<u8>}
+impl PreparedChild {
+    fn start(self,watch:&Watchdog,deadline:Instant)->io::Result<Child>{
+        let Self{child,bootstrap_write,packet}=self;
+        if Instant::now()>=deadline{return Err(failed())}
+        // Child remains suspended until SID/session and exact duplicated
+        // handle setup are complete and the watchdog is active.
+        if unsafe{ResumeThread(raw(&child.thread))}!=1{return Err(failed())}
+        watch.deadline(deadline.min(Instant::now()+Duration::from_secs(10)))?;
+        let mut actual=0u32;
+        // This single bounded message is only child-relative descriptor
+        // numbers. No account, run data, bearer, or reusable credential.
+        if unsafe{WriteFile(raw(&bootstrap_write),packet.as_ptr().cast(),packet.len() as u32,&mut actual,ptr::null_mut())}==0||actual as usize!=packet.len(){return Err(failed())}
+        drop(bootstrap_write); // EOF required by the receiver, exactly one frame.
+        watch.deadline(deadline)?;
+        Ok(child)
+    }
+}
+fn create_child(python:&Path,read:OwnedHandle,write:OwnedHandle)->io::Result<PreparedChild>{
     let application=wide_path(python)?;
     let cwd=wide_path(python.parent().ok_or_else(unavailable)?)?;
-    let mut command=command_line(python,&read,&write)?;
+    let (boot_read,boot_write)=make_pipe()?;
+    let boot_value=raw(&boot_read) as usize;
+    let mut command=command_line(python,&boot_read)?;
     let mut env=env_block()?;
-    let mut handles=[raw(&read),raw(&write)];
-    inheritable(&read,true)?;inheritable(&write,true)?;
+    let mut handles=[raw(&boot_read)];
+    // Only this metadata-only read endpoint is inheritable at any moment.
+    // Actual read/write data endpoints remain non-inheritable from creation
+    // through DuplicateHandle, even if another app thread launches a process.
+    inheritable(&boot_read,true)?;
     let mut attrs=AttributeList::new(&mut handles)?;
     // No STARTF_USESTDHANDLES redirection: CREATE_NEW_CONSOLE gives the
-    // child its real native console stdin/stdout/stderr. Only the explicitly
-    // whitelisted protocol endpoints are inherited from this process.
+    // child its own console. Only the bootstrap endpoint is inherited.
     let mut startup:StartupInfoExW=unsafe{mem::zeroed()};
     startup.startup.cb=mem::size_of::<StartupInfoExW>() as u32;
     startup.attributes=attrs.ptr();
@@ -222,17 +263,22 @@ fn create_child(python:&Path,read:OwnedHandle,write:OwnedHandle)->io::Result<Chi
     let success=unsafe{CreateProcessW(application.as_ptr(),command.as_mut_ptr(),ptr::null_mut(),ptr::null_mut(),1,
         CREATE_NEW_CONSOLE|CREATE_SUSPENDED|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT,
         env.as_mut_ptr().cast(),cwd.as_ptr(),&mut startup.startup,&mut info)};
-    // Remove the parent's inheritable copies before the child can execute.
-    // They are also closed on every return path.
-    let _=inheritable(&read,false);let _=inheritable(&write,false);
-    drop(read);drop(write);
+    let _=inheritable(&boot_read,false);
+    drop(boot_read);
     if success==0{return Err(unavailable())}
     let process=match own(info.process){Ok(p)=>p,Err(e)=>{let _=own(info.thread);return Err(e)}};
     let thread=match own(info.thread){Ok(t)=>t,Err(e)=>{unsafe{TerminateProcess(raw(&process),1);}return Err(e)}};
     let child=Child{process:Arc::new(process),thread,pid:info.process_id};
     if child.pid==0||unsafe{GetProcessId(raw(&child.process))}!=child.pid{return Err(failed())}
     same_user_session(raw(&child.process))?;
-    Ok(child)
+    // Destination handle table is the verified exact suspended child's table.
+    // If any operation fails, Child drop destroys only this child and closes
+    // any partially duplicated remote endpoints; never resume it.
+    let remote_read=duplicate_into_child(&read,&child)?;
+    let remote_write=duplicate_into_child(&write,&child)?;
+    drop(read);drop(write);
+    let packet=bootstrap_packet(child.pid,remote_read,remote_write,boot_value)?;
+    Ok(PreparedChild{child,bootstrap_write:boot_write,packet})
 }
 
 /// Dedicated worker watchdog closes the child and cancels synchronous pipe
@@ -336,12 +382,11 @@ fn worker<P:LocalSdkProvider>(python:PathBuf,mut provider:P,launch_deadline:Inst
     let identity=provider.fresh_identity().map_err(|_|failed())?;
     if !valid_identity(&identity)||Instant::now()>=launch_deadline{return Err(failed())}
     let (child_read,parent_write)=make_pipe()?;let(parent_read,child_write)=make_pipe()?;
-    let child=create_child(&python,child_read,child_write)?;
+    let prepared=create_child(&python,child_read,child_write)?;
     let grant=(Instant::now()+GRANT_TTL).min(launch_deadline);
     if Instant::now()>=grant{return Err(failed())}
-    let watch=Watchdog::new(&child,grant)?;
-    // Verify SID/session and watchdog BEFORE resuming the direct process.
-    if unsafe{ResumeThread(raw(&child.thread))}!=1{return Err(failed())}
+    let watch=Watchdog::new(&prepared.child,grant)?;
+    let child=prepared.start(&watch,grant)?;
     serve(Channel{read:parent_read,write:parent_write,buffer:Vec::new()},&child,grant,identity,&mut provider,&watch,ready)
 }
 
@@ -387,15 +432,20 @@ mod tests {
         let python=std::env::var_os("PIDAILEY_TEST_WINDOWS_PYTHON").map(PathBuf::from).expect("set verified absolute bundled Python path after manifest verification");
         assert!(available(&python));
         let (child_read,parent_write)=make_pipe().unwrap();let(parent_read,child_write)=make_pipe().unwrap();
-        let child=create_child(&python,child_read,child_write).unwrap();
+        let prepared=create_child(&python,child_read,child_write).unwrap();
         let deadline=Instant::now()+Duration::from_secs(20);
-        let watch=Watchdog::new(&child,deadline).unwrap();
-        assert_eq!(unsafe{ResumeThread(raw(&child.thread))},1);
+        let watch=Watchdog::new(&prepared.child,deadline).unwrap();
+        let child=prepared.start(&watch,deadline).unwrap();
         let mut channel=Channel{read:parent_read,write:parent_write,buffer:Vec::new()};
         let hello=channel.frame(&child,deadline).unwrap();assert!(hello.check(0,child.pid));
         // Do not grant an account session. Close this synthetic channel,
         // stop its watchdog, then reap this exact child.
         drop(channel);drop(watch);drop(child);
+    }
+    #[test]fn bootstrap_is_only_bounded_target_handle_metadata(){
+        let packet=bootstrap_packet(77,80,81,79).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&packet).unwrap(),json!({"v":1,"pid":77,"read":80,"write":81}));
+        for (pid,read,write,boot) in [(0,80,81,79),(77,80,80,79),(77,79,81,79),(77,80,79,79),(77,1,81,79),(77,usize::MAX,81,79)]{assert!(bootstrap_packet(pid,read,write,boot).is_err());}
     }
     #[test]fn fixed_protocol_rejects_foreign_and_replayed_ops(){
         let parse=|s:&str|serde_json::from_str::<Request>(s);

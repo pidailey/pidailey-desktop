@@ -8,6 +8,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fmt, io::Read, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use zeroize::Zeroizing;
+use crate::desktop_session_vault::{self, GateLease, SavedSession};
+use std::path::{Path,PathBuf};
 
 const ORIGIN: &str = "https://workflow.pidailey.workers.dev";
 const START: &str = "/api/auth/desktop/start";
@@ -21,7 +23,7 @@ const FRESH_FOR: Duration = Duration::from_secs(60);
 const MAX_SESSION_SECONDS: u64 = 8 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthError { Network, Unavailable, Invalid, NotSignedIn, Busy, PendingExpired, RateLimited, RevocationUnconfirmed }
+pub enum AuthError { Network, Unavailable, Invalid, NotSignedIn, Busy, PendingExpired, RateLimited, RevocationUnconfirmed, SavedSessionUnavailable, SavedLogoutUnconfirmed }
 impl fmt::Display for AuthError {
     fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
         f.write_str(match self {
@@ -32,7 +34,9 @@ impl fmt::Display for AuthError {
             Self::Busy=>"Finish or cancel the existing sign-in first.",
             Self::PendingExpired=>"The sign-in expired. Start again.",
             Self::RateLimited=>"Too many sign-in attempts. Try again later.",
-            Self::RevocationUnconfirmed=>"Signed out locally. Server revocation could not be confirmed."
+            Self::RevocationUnconfirmed=>"Signed out locally. Server revocation could not be confirmed.",
+            Self::SavedSessionUnavailable=>"Secure saved sign-in is unavailable. Sign in normally or retry the saved sign-in.",
+            Self::SavedLogoutUnconfirmed=>"Signed out locally. Saved sign-in removal could not be confirmed; server logout may also be incomplete."
         })
     }
 }
@@ -155,6 +159,9 @@ pub struct DesktopAuth {
     session:Option<Session>,
     verified:Option<(AccountSnapshot,Instant)>,
     generation:u64,
+    vault_marker:Option<PathBuf>,
+    remembered_revision:Option<u64>,
+    restore_blocked:bool,
 }
 fn base64url_exact(s:&str,digits:usize,bytes:usize)->bool {
     let canonical_tail=match bytes {
@@ -202,7 +209,7 @@ impl DesktopAuth {
         let client=Client::builder().redirect(Policy::none()).connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15)).https_only(true)
             .build().map_err(|_|AuthError::Unavailable)?;
-        Ok(Self{client,attempt:None,session:None,verified:None,generation:0})
+        Ok(Self{client,attempt:None,session:None,verified:None,generation:0,vault_marker:None,remembered_revision:None,restore_blocked:false})
     }
     fn bump(&mut self)->Result<(),AuthError> {
         self.generation=self.generation.checked_add(1).ok_or(AuthError::Invalid)?;
@@ -225,8 +232,126 @@ impl DesktopAuth {
             .min(session.expires_at.checked_sub(current_unix().ok()?)?);
         (remaining>0).then_some(remaining)
     }
+    /// A native app-local path generated once by Rust, never from WebView.
+    /// Configuration itself does not read an OS credential or create a file.
+    pub fn configure_session_vault(&mut self,marker:&Path)->Result<(),AuthError>{
+        if !desktop_session_vault::valid_marker_path(marker){
+            return Err(AuthError::SavedSessionUnavailable)
+        }
+        if self.vault_marker.as_ref().is_some_and(|old|old.as_path()!=marker){return Err(AuthError::SavedSessionUnavailable)}
+        self.vault_marker=Some(marker.to_owned());Ok(())
+    }
+    /// Adapter capability only: this does not probe whether the OS store is unlocked.
+    pub fn session_vault_supported(&self)->bool{
+        desktop_session_vault::adapter_supported()
+            &&self.vault_marker.as_deref().is_some_and(desktop_session_vault::valid_marker_path)
+    }
+    /// Nonsecret durable preference hint only, no credential-store access.
+    pub fn saved_resume_available(&self)->bool{
+        self.session_vault_supported()&&!self.restore_blocked&&self.session.is_none()&&!self.has_pending()
+            &&self.vault_marker.as_deref().is_some_and(desktop_session_vault::saved_resume_marker)
+    }
+    pub fn remembered_session_active(&self)->bool {
+        self.remembered_revision.is_some() && self.snapshot().is_some()
+    }
+    fn vault_gate(&self)->Result<GateLease,AuthError>{
+        GateLease::acquire(self.vault_marker.as_deref().ok_or(AuthError::SavedSessionUnavailable)?)
+            .map_err(|_|AuthError::SavedSessionUnavailable)
+    }
+    /// Explicit user opt-in from a trusted native action after real login.
+    /// The caller never obtains any credential or account selector.
+    pub fn remember_current_session(&mut self)->Result<(),AuthError>{
+        let account=self.verify()?;
+        let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
+        desktop_session_vault::prepare_remember_root(self.vault_marker.as_deref().ok_or(AuthError::SavedSessionUnavailable)?)
+            .map_err(|_|AuthError::SavedSessionUnavailable)?;
+        let gate=self.vault_gate()?;
+        self.remembered_revision=None;self.restore_blocked=true;
+        gate.remember(session.token.as_str(),&session.account_id,account.revision,session.expires_at,current_unix()?)
+            .map_err(|_|AuthError::SavedSessionUnavailable)?;
+        self.remembered_revision=Some(account.revision);self.restore_blocked=false;Ok(())
+    }
+    /// Explicit "Resume saved sign-in" action only. No current session or
+    /// principal is installed until real HTTPS status verifies every field.
+    pub fn restore_session(&mut self)->Result<Option<AccountSnapshot>,AuthError>{
+        if self.session.is_some()||self.has_pending() {return Err(AuthError::Busy)}
+        if self.restore_blocked{return Ok(None)}
+        self.attempt=None;self.verified=None;self.remembered_revision=None;
+        let gate=self.vault_gate()?;
+        let saved=match gate.restore(current_unix()?){
+            Ok(Some(saved))=>saved,
+            Ok(None)=>return Ok(None),
+            Err(_)=>return Err(AuthError::SavedSessionUnavailable),
+        };
+        let reply=match self.fetch_status(saved.bearer.as_str()){
+            Ok(reply)=>reply,
+            Err(error) if matches!(error,AuthError::NotSignedIn|AuthError::Invalid)=>{
+                self.restore_blocked=true;
+                gate.forget().map_err(|_|AuthError::SavedSessionUnavailable)?;
+                return Err(error)
+            },
+            Err(error)=>return Err(error), // network outage: no authority; explicit retry only
+        };
+        let account=match validate_saved_status(&saved,reply){
+            Ok(a)=>a,
+            Err(error)=>{
+                self.restore_blocked=true;
+                gate.forget().map_err(|_|AuthError::SavedSessionUnavailable)?;
+                return Err(error)
+            }
+        };
+        self.bump()?;
+        self.remembered_revision=Some(account.revision);
+        self.session=Some(Session{token:saved.bearer,account_id:saved.account_id,expires_at:saved.expires_at});
+        self.verified=Some((account.clone(),Instant::now()));
+        Ok(Some(account))
+    }
+    /// Disable future resume first, then remove only this native OS entry.
+    /// The in-memory active session is otherwise retained until sign-out.
+    pub fn forget_saved_session(&mut self)->Result<(),AuthError>{
+        self.restore_blocked=true;self.remembered_revision=None;
+        self.vault_gate()?.forget().map_err(|_|AuthError::SavedSessionUnavailable)
+    }
+    fn clear_if_configured(&mut self)->Result<(),AuthError>{
+        let remembered=self.remembered_revision.is_some();
+        self.restore_blocked=true;self.remembered_revision=None;
+        let Some(marker)=self.vault_marker.as_ref() else{return Ok(())};
+        // Memory-only sign-ins with no resume marker never access the OS store.
+        if !remembered {
+            match std::fs::symlink_metadata(marker){
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),
+                Err(_)=>return Err(AuthError::SavedSessionUnavailable),
+                Ok(_)=>{}
+            }
+        }
+        self.vault_gate()?.forget().map_err(|_|AuthError::SavedSessionUnavailable)
+    }
+    fn invalidate_session(&mut self)->Result<(),AuthError>{
+        self.session=None;self.verified=None;self.bump()?;
+        self.clear_if_configured()
+    }
+    fn fetch_status(&self,token:&str)->Result<StatusReply,AuthError>{
+        let response=self.client.get(format!("{ORIGIN}{SESSION}")).bearer_auth(token).send().map_err(|_|AuthError::Network)?;
+        if response.status()!=StatusCode::OK{return Err(failure(response.status()))}
+        parse(response)
+    }
     pub fn start(&mut self)->Result<BrowserLogin,AuthError>{
         if self.session.is_some(){return Err(AuthError::Busy)}
+        // A fresh browser sign-in supersedes a previous saved account. A
+        // previously denied/missing gate never loads or reuses a token.
+        if let Some(marker)=self.vault_marker.as_ref(){
+            match std::fs::symlink_metadata(marker){
+                Ok(_)=>{
+                    let gate=self.vault_gate()?;
+                    if gate.allowed().map_err(|_|AuthError::SavedSessionUnavailable)?{
+                        gate.forget().map_err(|_|AuthError::SavedSessionUnavailable)?;
+                    }
+                },
+                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+                Err(_)=>return Err(AuthError::SavedSessionUnavailable),
+            }
+        }
+        self.restore_blocked=true;self.remembered_revision=None;
         self.attempt=None;self.verified=None;self.bump()?;
         let mut raw=Zeroizing::new([0u8;32]);
         getrandom::fill(&mut *raw).map_err(|_|AuthError::Unavailable)?;
@@ -277,19 +402,22 @@ impl DesktopAuth {
     pub fn verify(&mut self)->Result<AccountSnapshot,AuthError>{
         self.verified=None;
         let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
-        if current_unix()? >= session.expires_at{self.session=None;self.bump()?;return Err(AuthError::NotSignedIn)}
-        let response=self.client.get(format!("{ORIGIN}{SESSION}")).bearer_auth(session.token.as_str()).send().map_err(|_|AuthError::Network)?;
-        if response.status()!=StatusCode::OK{
-            let error=failure(response.status());
-            if error==AuthError::NotSignedIn{self.session=None;self.bump()?}
-            return Err(error)
-        }
-        let reply:StatusReply=parse(response)?;
+        if current_unix()? >= session.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
+        let reply=match self.fetch_status(session.token.as_str()){
+            Ok(reply)=>reply,
+            Err(error)=>{
+                if matches!(error,AuthError::NotSignedIn|AuthError::Invalid){self.invalidate_session()?;}
+                return Err(error)
+            }
+        };
         if !reply.account.valid()||reply.account.account_id!=session.account_id||reply.expires_at!=session.expires_at
             ||!valid_expiry(reply.expires_in,reply.expires_at)? {
-            self.session=None;self.bump()?;
+            self.invalidate_session()?;
             return Err(AuthError::Invalid)
         }
+        // A changed authoritative revision may continue in memory with the
+        // current server grant, but never silently renew prior save consent.
+        if self.remembered_revision.is_some_and(|old|old!=reply.account.revision){self.clear_if_configured()?;}
         self.verified=Some((reply.account.clone(),Instant::now()));
         Ok(reply.account)
     }
@@ -304,14 +432,14 @@ impl DesktopAuth {
     /// URI are constants; no remote content can select a path, token, or user.
     pub fn get_server_runs(&mut self)->Result<ServerRuns,AuthError>{
         let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
-        if current_unix()? >= session.expires_at{self.session=None;self.verified=None;self.bump()?;return Err(AuthError::NotSignedIn)}
+        if current_unix()? >= session.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
         let response=match self.client.get(format!("{ORIGIN}{SERVER_RUNS}")).bearer_auth(session.token.as_str()).send(){
             Ok(r)=>r,
             Err(_)=>{self.verified=None;return Err(AuthError::Network)}
         };
         if response.status()!=StatusCode::OK{
             let status=response.status();self.verified=None;
-            if status==StatusCode::UNAUTHORIZED{self.session=None;self.bump()?}
+            if status==StatusCode::UNAUTHORIZED{self.invalidate_session()?;}
             return Err(if status==StatusCode::FORBIDDEN {AuthError::NotSignedIn}else{failure(status)})
         }
         let runs:ServerRuns=match parse_bounded(response,MAX_SERVER_RUNS_RESPONSE){
@@ -324,13 +452,26 @@ impl DesktopAuth {
     pub fn logout(&mut self)->Result<(),AuthError>{
         self.attempt=None;self.verified=None;
         let session=self.session.take();self.bump()?;
-        let Some(session)=session else{return Ok(())};
-        let response=self.client.post(format!("{ORIGIN}{LOGOUT}")).bearer_auth(session.token.as_str())
-            .send().map_err(|_|AuthError::RevocationUnconfirmed)?;
-        if response.status()!=StatusCode::OK{return Err(AuthError::RevocationUnconfirmed)}
-        let reply:LogoutReply=parse(response).map_err(|_|AuthError::RevocationUnconfirmed)?;
-        if reply.ok{Ok(())}else{Err(AuthError::RevocationUnconfirmed)}
+        // Deny+delete saved authority first; always attempt server revocation
+        // even if the OS credential store is locked or unavailable.
+        let saved=self.clear_if_configured();
+        let remote=(||{
+            let Some(session)=session else{return Ok(())};
+            let response=self.client.post(format!("{ORIGIN}{LOGOUT}")).bearer_auth(session.token.as_str())
+                .send().map_err(|_|AuthError::RevocationUnconfirmed)?;
+            if response.status()!=StatusCode::OK{return Err(AuthError::RevocationUnconfirmed)}
+            let reply:LogoutReply=parse(response).map_err(|_|AuthError::RevocationUnconfirmed)?;
+            if reply.ok{Ok(())}else{Err(AuthError::RevocationUnconfirmed)}
+        })();
+        if saved.is_err(){Err(AuthError::SavedLogoutUnconfirmed)}else{remote}
     }
+}
+fn validate_saved_status(saved:&SavedSession,reply:StatusReply)->Result<AccountSnapshot,AuthError>{
+    if !reply.account.valid()||reply.account.account_id!=saved.account_id||reply.account.revision!=saved.revision
+        ||reply.expires_at!=saved.expires_at||!valid_expiry(reply.expires_in,reply.expires_at)?{
+        return Err(AuthError::Invalid)
+    }
+    Ok(reply.account)
 }
 #[cfg(test)]
 mod tests {
@@ -347,6 +488,32 @@ mod tests {
         assert!(runs.valid());runs.runs[0].steps.swap(0,1);assert!(!runs.valid());
         runs.runs[0].steps.swap(0,1);runs.mode="local".into();assert!(!runs.valid());runs.mode="server".into();
         runs.freshness.stale=false;assert!(!runs.valid());runs.freshness.stale=true;assert!(runs.valid());
+    }
+    #[test]fn capability_and_resume_hint_are_not_authentication_and_do_no_creation(){
+        let mut auth=DesktopAuth::new().unwrap();
+        assert!(!auth.session_vault_supported());assert!(!auth.saved_resume_available());
+        let mut random=[0u8;12];getrandom::fill(&mut random).unwrap();
+        let root=std::env::temp_dir().canonicalize().unwrap().join(format!("pidailey-native-restore-hint-{}",URL_SAFE_NO_PAD.encode(random)));
+        let marker=root.join(desktop_session_vault::MARKER_NAME);
+        auth.configure_session_vault(&marker).unwrap();
+        assert_eq!(auth.session_vault_supported(),desktop_session_vault::adapter_supported());
+        assert!(!auth.saved_resume_available());assert!(!root.exists());
+        assert!(auth.snapshot().is_none());assert!(auth.verified_generation().is_none());
+    }
+    #[test]fn saved_status_must_match_live_identity_revision_and_exact_expiry(){
+        let now=current_unix().unwrap();
+        let account_id=URL_SAFE_NO_PAD.encode([1u8;16]);
+        let saved=SavedSession{bearer:Zeroizing::new(URL_SAFE_NO_PAD.encode([2u8;32])),
+            account_id:account_id.clone(),revision:7,expires_at:now+300};
+        let reply=|id:String,revision:u64,expires_at:u64,access:&str|StatusReply{
+            account:AccountSnapshot{account_id:id,email:"person@example.test".into(),status:"approved".into(),access:access.into(),revision},
+            expires_in:300,expires_at};
+        assert!(validate_saved_status(&saved,reply(account_id.clone(),7,now+300,"read_only")).unwrap().has_workspace_access());
+        assert!(validate_saved_status(&saved,reply(account_id.clone(),8,now+300,"full")).is_err());
+        assert!(validate_saved_status(&saved,reply(URL_SAFE_NO_PAD.encode([3u8;16]),7,now+300,"full")).is_err());
+        assert!(validate_saved_status(&saved,reply(account_id.clone(),7,now+301,"full")).is_err());
+        // Local role is never saved. A live authoritative None is not promoted.
+        assert!(!validate_saved_status(&saved,reply(account_id,7,now+300,"none")).unwrap().has_workspace_access());
     }
     #[test]fn canonical_account_requires_approved_grant(){
         let mut a=AccountSnapshot{account_id:URL_SAFE_NO_PAD.encode([1u8;16]),email:"person@example.test".into(),status:"pending".into(),access:"none".into(),revision:1};

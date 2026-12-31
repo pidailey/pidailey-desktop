@@ -2,7 +2,7 @@
 
 This entry is separate from the existing browser site and the earlier inert pinned website-resource preview. It uses the exact already bundled transparent Pidailey mark and Google Sans Latin font. The renderer has no remote requests, credential inputs, storage of sessions, dynamic command names, or browser navigation. It is **not** authentication authority.
 
-Native integration must load exactly `frontend/workflow-local.html` in the dedicated `local-workspace` WebView label and restrict the eleven commands to the exact installed application origin/route and label. Do not grant these capabilities to the remote Workflow/Console preview. The app CSP must allow self script modules and the exact documented Tauri-local IPC transport origin only. The page's meta CSP additionally denies remote asset/network/form/frame/object access. Existing browser UI and preview resources are unchanged.
+Native integration must load exactly `frontend/workflow-local.html` in the dedicated `local-workspace` WebView label and restrict the twenty-two commands to the exact installed application origin/route and label. Do not grant these capabilities to the remote Workflow/Console preview. The app CSP must allow self script modules and the exact documented Tauri-local IPC transport origin only. The page's meta CSP additionally denies remote asset/network/form/frame/object access. Existing browser UI and preview resources are unchanged.
 
 ## Native contract
 
@@ -37,3 +37,44 @@ Authentication invalidation, session generation change, local-mode exit and avai
 The model metadata is projected from verified source hashes workflow.json SHA256 `12ef31b75d5d58410d82b4f56102d4a9f6b19e650e35bf00917fef4960d95d09` and catalog.json SHA256 `a5e62a0d5e77e1e24613d34bf82693050478af23d6293d6d828abd11dca158a3`. Video remains default. All 15 exact additional catalog frameworks remain discoverable; those without native execution are explicitly marked unavailable by selected view, not fabricated. Server read-only metadata exists only for Video coverage. No actual upload, agent execution or server mutation is activated here. Verified account display expires locally after the native freshness budget; foreground return triggers at most one throttled visible revalidation (no periodic auth network polling). Hidden windows make no renderer requests. Server status is a drawn non-emoji indicator only inside verified approved workspace. If runtime/auth or platform support is unavailable, local run operations are disabled. No Linux/Windows/macOS support claim follows from these JS tests.
 
 Run `node --test tests/workflow-local-*.test.mjs`. Tests exercise model and shipped entrypoint using an isolated DOM/IPC fixture (including real JS event handling, explicit stale delete rejection, auth pairing, server-mode no-fallback and authoritative readback). They do **not** establish physical native WebView display, real accounts or production sign-in. Actual Chromium was unavailable in the development environment (installed launcher lacked executable); native target visual/device QA remains required.
+
+### Optional saved session
+
+The bundled view offers **Resume saved session** only when the verified native
+state reports a durable saved session on a supported OS. No session is restored
+automatically. Authenticated account views can opt in with **Remember this
+device** or remove saved persistence using **Forget saved session**; unapproved
+accounts do not acquire access by opting in. Controls are omitted when native
+storage support is not confirmed. Sign out remains independently available.
+The renderer never receives or stores credentials, chooses an account for a
+saved session, or instructs native storage where to write. The three fixed
+no-argument commands (`native_session_resume`, `native_session_remember`,
+`native_session_forget`) are invoked only on explicit visible user action and
+followed by a native workspace-state readback. Native vault and server account
+verification remain authoritative. No hidden or background vault polling.
+
+### Local human review and assigned agent pairing
+
+Full-access owner run rows expose review and agent-pair controls only
+from exact native action projections. A review selects immutable run
+instance/revision/stage/attempt, then reads the native bounded artifact
+manifest. The renderer checks the exact echo, local-only scope, metadata
+integrity, approval flags, and decision-specific gates. Each approval or
+rejection requires explicit confirmation, including separate required gate
+checkboxes for approval. The result must return the exact next-revision
+receipt and appear in the subsequent native state readback before the UI
+says it was confirmed. This is local metadata review, not content inspection
+or authorization to publish. No file paths/content, owner credentials or
+server authority are revealed. Hidden/session changes scrub the dialog and
+any late results cannot reopen it.
+
+Assigned agent MCP is separate from read-only MCP. It requires explicit
+Full-access native owner action projection and Linux capability. Preparing
+an assigned stage displays the exact run/stage/attempt/agent and scope;
+a separate affirmative scope confirmation is required before native starts a
+listener. The external client's peer and parent process identity then require
+another explicit approval. Only a fixed copyable companion configuration is
+displayed; the renderer never executes commands or receives grant secrets.
+Pending pairing status is bounded and visible-dialog-only. Active status
+requires explicit refresh; returning to the view never approves anything.
+Closing/hiding scrubs display; native owns cancellation and revocation.

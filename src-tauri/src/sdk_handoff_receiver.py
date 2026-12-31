@@ -238,20 +238,45 @@ def _run_channel(windows_args):
 
 
 
+MAX_BOOTSTRAP = 256
+
+
 def _windows_metadata(args):
-    # Handle values and process identity/time are descriptive integers; they
-    # are not secrets or portable credentials. No paths or operation input.
-    if (len(args) != 4 or not all(isinstance(x, str) and re.fullmatch(r"[1-9][0-9]{0,19}", x) for x in args)):
+    # Only a metadata-only inherited bootstrap handle, parent PID and parent
+    # creation time. The actual data endpoints are not argv values or globally
+    # inheritable handles. No paths, credentials, or operation input.
+    if (len(args) != 3 or not all(isinstance(x, str) and re.fullmatch(r"[1-9][0-9]{0,19}", x) for x in args)):
         raise _invalid()
-    read, write, pid, created = map(int, args)
-    if (read == write or read < 4 or write < 4 or read >= 2**64 or write >= 2**64
-            or pid > 2**32-1 or created >= 2**64):
+    boot, pid, created = map(int, args)
+    if boot < 4 or boot >= 2**64-1 or pid > 2**32-1 or created >= 2**64:
         raise _invalid()
-    return read, write, pid, created
+    return boot, pid, created
+
+
+def _windows_bootstrap_metadata(payload, expected_pid, boot, max_handle):
+    # Exactly one bounded EOF-terminated frame from verified parent. Numeric
+    # handles are valid only in the process whose PID is named in this frame.
+    if (not isinstance(payload, bytes) or not 0 < len(payload) <= MAX_BOOTSTRAP
+            or not payload.endswith(b"\n") or payload.count(b"\n") != 1
+            or not _integer(expected_pid, 1, 2**32-1)
+            or not _integer(boot, 4, max_handle-1)):
+        raise _invalid()
+    try:
+        value = json.loads(payload.decode("ascii"), object_pairs_hook=_unique)
+    except (ValueError, UnicodeError, RecursionError, HandoffError):
+        raise _invalid() from None
+    if (not _object(value, ("v", "pid", "read", "write"))
+            or type(value["v"]) is not int or value["v"] != 1
+            or type(value["pid"]) is not int or value["pid"] != expected_pid
+            or not _integer(value["read"], 4, max_handle-1)
+            or not _integer(value["write"], 4, max_handle-1)
+            or len({boot, value["read"], value["write"]}) != 3):
+        raise _invalid()
+    return value["read"], value["write"]
 
 
 def _windows_accept(args):
-    """Direct Windows native process + restricted inherited anonymous pipes.
+    """Direct Windows child + metadata-only bootstrap and private data pipes.
 
     No public/named listening endpoint or token is opened. PID and creation
     time bind the live parent instance; token user SID and session must match.
@@ -259,7 +284,7 @@ def _windows_accept(args):
     """
     if sys.platform != "win32":
         raise _invalid()
-    read_value, write_value, expected_pid, expected_created = _windows_metadata(args)
+    boot_value, expected_pid, expected_created = _windows_metadata(args)
     if os.getppid() != expected_pid:
         raise _invalid()
     import ctypes
@@ -296,23 +321,28 @@ def _windows_accept(args):
     tokens = []
     accepted_handles = []
     max_handle = (1 << (ctypes.sizeof(ptr)*8))-1
-    if read_value >= max_handle or write_value >= max_handle:
+    if boot_value >= max_handle:
         raise _invalid()
-    read_handle, write_handle = handle(read_value), handle(write_value)
+    boot_handle = handle(boot_value)
     try:
-        # Must be actual inherited pipe handles, not stdio, process, console,
-        # file, socket, or arbitrary caller-selected object. Clear and verify
-        # handle inheritance BEFORE any authenticated data is read.
+        # The single inherited handle carries no account metadata. It is
+        # accepted only as a pipe, never as stdio or another object; clear
+        # inheritance immediately. Data handles are duplicated directly into
+        # this child with inherit=false and must ALREADY be non-inheritable.
         standard = {get_std(x & 0xffffffff) for x in (-10,-11,-12)}
-        for h in (read_handle,write_handle):
+        def accept_pipe(h, *, bootstrap):
             if h.value in standard or get_type(h) != 3:  # FILE_TYPE_PIPE
                 raise _invalid()
             flags=dword()
-            if not get_flags(h,ctypes.byref(flags)) or not set_flags(h,1,0):
+            if not get_flags(h,ctypes.byref(flags)):
                 raise _invalid()
-            if not get_flags(h,ctypes.byref(flags)) or flags.value & 1:
+            if bootstrap:
+                if not set_flags(h,1,0) or not get_flags(h,ctypes.byref(flags)):
+                    raise _invalid()
+            if flags.value & 1:
                 raise _invalid()
             accepted_handles.append(h)
+        accept_pipe(boot_handle,bootstrap=True)
         # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, no write rights.
         parent = open_process(0x00101000,False,expected_pid)
         if not parent or wait(parent,0) != 0x102: # WAIT_TIMEOUT = live process
@@ -353,6 +383,37 @@ def _windows_accept(args):
         for token in tokens:
             close(token)
         tokens.clear()
+
+        # The verified live parent closes the bootstrap write end immediately
+        # after one bounded frame. Require EOF before accepting data handles;
+        # reject replay, a second frame, or a writer left open. An unrelated
+        # process accidentally inheriting only the bootstrap read end could
+        # consume these numbers, but cannot use the child-relative endpoints.
+        deadline=time.monotonic()+20
+        packet=bytearray()
+        while True:
+            if wait(parent,0) != 0x102 or time.monotonic()>=deadline:
+                raise _invalid()
+            available=dword()
+            if not peek(boot_handle,None,0,None,ctypes.byref(available),None):
+                if ctypes.get_last_error() == 109:  # ERROR_BROKEN_PIPE = EOF
+                    break
+                raise _invalid()
+            if not available.value:
+                time.sleep(.02);continue
+            if len(packet)+available.value>MAX_BOOTSTRAP or b"\n" in packet:
+                raise _invalid()
+            count=available.value
+            buffer=ctypes.create_string_buffer(count);got=dword()
+            if not read_file(boot_handle,buffer,count,ctypes.byref(got),None) or not 0 < got.value <= count:
+                raise _invalid()
+            packet.extend(buffer.raw[:got.value])
+        read_value,write_value=_windows_bootstrap_metadata(bytes(packet),os.getpid(),boot_value,max_handle)
+        if not close(boot_handle):raise _invalid()
+        accepted_handles.remove(boot_handle)
+        read_handle,write_handle=handle(read_value),handle(write_value)
+        accept_pipe(read_handle,bootstrap=False)
+        accept_pipe(write_handle,bootstrap=False)
 
         class InheritedPipes:
             def __init__(self):
@@ -409,7 +470,7 @@ if __name__ == "__main__":
     # Bundled native receiver: the exact same source is passed through an
     # immutable sealed anonymous file descriptor to isolated system Python.
     # This entry does not accept an alternate path or CLI operation.
-    if sys.platform == "win32" and len(sys.argv) == 6 and sys.argv[0] == "-c" and sys.argv[1] == "--desktop-handoff-windows":
+    if sys.platform == "win32" and len(sys.argv) == 5 and sys.argv[0] == "-c" and sys.argv[1] == "--desktop-handoff-windows-bootstrap":
         raise SystemExit(_run_channel(sys.argv[2:]))
     if sys.argv[1:] != ["--desktop-handoff"]:
         print("Desktop session unavailable or expired. Reopen it from Pidailey.", file=sys.stderr)

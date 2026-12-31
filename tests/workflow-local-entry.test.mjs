@@ -11,7 +11,7 @@ class FakeNode{
  append(...nodes){for(const n of nodes){if(n.tagName==='#FRAGMENT')this.children.push(...n.children);else this.children.push(n);}}
  replaceChildren(...nodes){this.children=[];this._text='';this.append(...nodes);}
  querySelectorAll(selector){
-    const result=[];const match=n=>selector==='button'?n.tagName==='BUTTON':selector==='select'?n.tagName==='SELECT':selector==='[value="original"]'?n.value==='original':false;
+    const result=[];const match=n=>selector==='button'?n.tagName==='BUTTON':selector==='select'?n.tagName==='SELECT':selector==='input'?n.tagName==='INPUT':selector==='[value="original"]'?n.value==='original':false;
     for(const child of this.children){if(match(child))result.push(child);result.push(...child.querySelectorAll(selector));}return result;
  }
  querySelector(selector){return this.querySelectorAll(selector)[0]??null;}
@@ -282,5 +282,163 @@ test('MCP opens only for available Local workspace and waits for explicit native
    state={...base,sessionGeneration:2,mcpAvailable:false};await ids.refresh.emit('click');await turn();
    assert.equal(ids['mcp-dialog'].open,false);assert.equal(ids['mcp-open'].hidden,true);
    assert.equal(ids['mcp-command'].value,'');assert.equal(ids['mcp-peer-executable'].textContent,'');
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();Date.now=realNow;delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('durable session only resumes and remembers or forgets on explicit user click, native readback controls presentation',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let state={authenticated:false,savedSessionAvailable:true};
+ const calls=[];
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push(command);assert.deepEqual(args,{});
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_session_resume'){state={...base,sessionVaultAvailable:true,sessionRemembered:true};return {ignored:'never render'};}
+   if(command==='native_session_forget'){state={...state,sessionRemembered:false,savedSessionAvailable:false};return {};}
+   if(command==='native_session_remember'){state={...state,sessionRemembered:true};return {};}
+   if(command==='native_logout'){state={authenticated:false,savedSessionAvailable:false};return {};}
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?vault-explicit');await turn();
+   assert.deepEqual(calls,['local_workspace_state']);assert.equal(ids['session-resume'].hidden,false);assert.equal(ids['auth-session-action'].textContent,'Forget saved session');
+   doc.visibilityState='hidden';doc.listeners.visibilitychange();await ids['session-resume'].emit('click');await turn();
+   assert.deepEqual(calls,['local_workspace_state']);
+   doc.visibilityState='visible';await ids['session-resume'].emit('click');
+   assert.equal(ids.workspace.hidden,false);assert.equal(ids['workspace-session-action'].textContent,'Forget saved session');
+   assert.deepEqual(calls,['local_workspace_state','native_session_resume','local_workspace_state']);
+   await ids['workspace-session-action'].emit('click');
+   assert.equal(ids['workspace-session-action'].textContent,'Remember this device');
+   assert.match(ids['workspace-vault-status'].textContent,/no longer available/);
+   await ids['workspace-session-action'].emit('click');assert.equal(ids['workspace-session-action'].textContent,'Forget saved session');
+   assert.match(ids['workspace-vault-status'].textContent,/Session saved/);
+   await ids['sign-out'].emit('click');
+   assert.equal(ids.workspace.hidden,true);assert.equal(ids['session-resume'].hidden,true);
+   assert.equal(ids['workspace-vault-detail'].textContent,'');assert.equal(ids['workspace-vault-status'].textContent,'');
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('saved session marker alone never opens workspace; failed verification and unsupported vault stay fail closed',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let state={authenticated:false,savedSessionAvailable:true};const calls=[];
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push(command);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_session_resume')throw Error('private credential details');
+   if(command==='native_session_forget'){state={authenticated:false,savedSessionAvailable:false};return {};}
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?vault-unavailable');await turn();
+   await ids['session-resume'].emit('click');
+   assert.equal(ids.workspace.hidden,true);assert.match(ids['auth-vault-status'].textContent,/could not be verified/);assert.doesNotMatch(ids['auth-vault-status'].textContent,/private credential/);
+   await ids['auth-session-action'].emit('click');
+   assert.equal(ids['session-resume'].hidden,true);assert.equal(ids['auth-session-action'].hidden,true);
+   state={...base,workspaceAccess:false,account:{displayName:'Pending',role:'No access',status:'pending'},sessionVaultAvailable:true,sessionRemembered:false};
+   await ids['auth-refresh'].emit('click');assert.equal(ids.workspace.hidden,true);assert.equal(ids['auth-session-action'].textContent,'Remember this device');
+   state={...state,sessionVaultAvailable:false,sessionRemembered:true};await ids['auth-refresh'].emit('click');
+   assert.equal(ids['auth-session-action'].hidden,true);
+   await ids['auth-session-action'].emit('click');assert.equal(calls.includes('native_session_remember'),false);
+   state={authenticated:false,authPending:true,savedSessionAvailable:true,pairingCode:'PAIR1234',expiresIn:300};await ids['auth-refresh'].emit('click');
+   assert.equal(ids['session-resume'].hidden,true);assert.equal(ids['auth-session-action'].hidden,true);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('native startup first-display visibility races trigger at most one foreground retry and no hidden poll',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let firstReject;const calls=[];
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push(command);assert.equal(command,'local_workspace_state');assert.deepEqual(args,{});
+   if(calls.length===1)return new Promise((_,reject)=>{firstReject=reject;});
+   throw Error('native unavailable');
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?startup-first-display');await turn();
+   assert.equal(calls.length,1);
+   doc.visibilityState='hidden';doc.listeners.visibilitychange();
+   doc.visibilityState='visible';doc.listeners.visibilitychange();doc.listeners.visibilitychange();
+   firstReject(Error('native hidden'));await turn();await turn();
+   assert.equal(calls.length,2);assert.equal(ids.workspace.hidden,true);
+   doc.listeners.visibilitychange();doc.listeners.visibilitychange();await turn();assert.equal(calls.length,2);
+   doc.visibilityState='hidden';doc.listeners.visibilitychange();await turn();assert.equal(calls.length,2);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('actual bundled local review requires explicit matching gate checks and confirmation; stale identity scrubs review',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const stageId='02-storyboard',reviewSha='e'.repeat(64),run={scope:'local_only',mode:'local',runId:'local-review',graph:'video-v8-topic',runType:'original',title:'Pending human review',status:'local_pending',runInstance:'exact-instance',revision:5,canDelete:false,canReview:true,reviewActions:[{stageId,expectedAttempt:1,kind:'review'}]};
+ let state={...base,runs:[run]},release;
+ const target={runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:5,stageId,expectedAttempt:1};
+ const details={scope:'local_only',mode:'local',runId:run.runId,graph:run.graph,runInstance:run.runInstance,revision:5,stageId,attempt:1,
+ state:'awaiting_review',agent:'chatgpt',kind:'review',reviewSha,requiredGate:'topic',requiredReviewGates:['storyline'],gateApproved:true,manifestIntegrity:'verified',
+ artifacts:[{source:'submitted',stageId,attempt:1,role:'storyboard',artifactName:'storyboard.md',sha256:'b'.repeat(64),sizeBytes:12}],canApprove:true,canReject:true,
+ approvalScope:'local_operator_metadata_only',canonicalOwnerAuthorized:false,cloudCompleted:false,publicationAuthorized:false};
+ const calls=[];
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push([command,structuredClone(args)]);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='local_review_details'){assert.deepEqual(args,{request:target});return release?new Promise(res=>{release=res;}):structuredClone(details);}
+   if(command==='local_review_stage'){
+     assert.deepEqual(args,{request:{...target,reviewSha,confirmed:true,decision:'approve',confirmedGates:['storyline']}});
+     state={...state,runs:[{...run,revision:6,reviewActions:[]}]};return {...details,revision:6,state:'approved_local'};
+   }
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?review-explicit');await turn();
+   const open=()=>ids['run-list'].querySelectorAll('button')[0].emit('click');
+   await open();await turn();assert.equal(ids['review-dialog'].open,true);assert.match(ids['review-artifacts'].textContent,/storyboard.md/);
+   assert.equal(ids['review-approve'].disabled,true);
+   await ids['review-approve'].emit('click');assert.equal(calls.filter(([name])=>name==='local_review_stage').length,0);
+   ids['review-confirm'].checked=true;await ids['review-confirm'].emit('change');
+   const gate=ids['review-gates'].querySelectorAll('input')[0];gate.checked=true;await gate.emit('change');
+   assert.equal(ids['review-approve'].disabled,false);
+   await ids['review-approve'].emit('click');assert.equal(ids['review-dialog'].open,false);assert.equal(ids['review-artifacts'].textContent,'');
+   assert.match(ids['workspace-notice'].textContent,/Local approval confirmed/);
+   // Reopen with a new fixture, then hide before delayed details arrive.
+   state={...base,sessionGeneration:2,runs:[run]};await ids.refresh.emit('click');await turn();
+   release=true;const pending=open();await turn();assert.equal(typeof release,'function');
+   doc.visibilityState='hidden';doc.listeners.visibilitychange();release(details);await pending;await turn();
+   assert.equal(ids['review-dialog'].open,false);assert.equal(ids['review-artifacts'].textContent,'');assert.equal(ids['review-digest'].textContent,'');
+   await ids['review-approve'].emit('click');assert.equal(calls.filter(([name])=>name==='local_review_stage').length,1);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('assigned agent pairing requires user scope confirmation and separate explicit peer approval; active never auto polls',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const action={stageId:'01-research',agentId:'gemini',attempt:1};
+ const run={scope:'local_only',mode:'local',runId:'local-agent',graph:'video-v8-topic',runType:'original',title:'Assigned task',status:'local_pending',runInstance:'agent-instance',revision:3,canDelete:false,agentActions:[action]};
+ let state={...base,agentMcpAvailable:true,runs:[run]},pair={phase:'ended'};
+ const target={runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:run.revision,...action};
+ const prepared={confirmationId:'c'.repeat(32),expiresIn:60,runId:run.runId,graph:run.graph,runInstance:run.runInstance,revision:3,...action,scope:'assigned_local_agent',
+ canReadTask:true,canClaim:true,canUpdateProgress:true,canSubmitManifest:true,canApprove:false,canPublish:false};
+ const waiting={phase:'waiting',attemptId:'d'.repeat(32),scope:{mode:'assigned_agent',runId:run.runId,graph:run.graph,runInstance:run.runInstance,revision:3,...action,expiresAt:2000000000},socketPath:'/run/user/1000/pidailey/agent.sock',expiresIn:90,peer:null,decisionPending:false};
+ const peer={...waiting,phase:'approvePeer',expiresIn:30,peer:{pid:12,executable:'/usr/bin/agent',parentPid:23,parentExecutable:'/usr/bin/client'}};
+ const calls=[],realNow=Date.now;let offset=0;Date.now=()=>realNow()+offset;
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push([command,structuredClone(args)]);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_agent_mcp_prepare'){assert.deepEqual(args,{request:target});pair={phase:'confirmScope',selection:prepared};return prepared;}
+   if(command==='native_agent_mcp_status'){assert.deepEqual(args,{});return pair;}
+   if(command==='native_agent_mcp_confirm'){assert.deepEqual(args,{request:{confirmationId:prepared.confirmationId,approve:true}});pair=waiting;return waiting;}
+   if(command==='native_agent_mcp_decide'){assert.deepEqual(args,{request:{attemptId:waiting.attemptId,approve:true}});pair={...waiting,phase:'active',expiresIn:800};return pair;}
+   if(command==='native_agent_mcp_cancel'){pair={phase:'ended'};return pair;}
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?agent-pair-explicit');await turn();
+   assert.equal(ids['agent-mcp-open'].hidden,false);
+   await ids['run-list'].querySelectorAll('button')[0].emit('click');await turn();
+   assert.equal(ids['agent-pair-approve'].textContent,'Confirm scope');assert.equal(ids['agent-pair-command'].value,'');
+   assert.equal(calls.some(([c])=>c==='native_agent_mcp_confirm'),false);
+   await ids['agent-pair-approve'].emit('click');await turn();
+   assert.match(ids['agent-pair-command'].value,/^pidailey-local-agent-mcp --socket /);
+   assert.equal(ids['agent-pair-approve'].hidden,true);
+   pair=peer;
+   await ids['agent-pair-refresh'].emit('click');await turn();
+   assert.equal(ids['agent-pair-command'].value,'');assert.equal(ids['agent-pair-approve'].textContent,'Approve connection');
+   assert.match(ids['agent-pair-parent'].textContent,/\/usr\/bin\/client/);
+   assert.equal(calls.some(([c])=>c==='native_agent_mcp_decide'),false);
+   await ids['agent-pair-approve'].emit('click');await turn();assert.match(ids['agent-pair-status'].textContent,/Connected/);
+   const count=calls.length;offset+=5000;await new Promise(res=>setTimeout(res,1100));assert.equal(calls.length,count);
+   doc.visibilityState='hidden';doc.listeners.visibilitychange();assert.equal(ids['agent-pair-dialog'].open,false);assert.equal(ids['agent-pair-command'].value,'');
+   await ids['agent-pair-approve'].emit('click');await turn();assert.equal(calls.length,count);
+   doc.visibilityState='visible';await ids['agent-mcp-open'].emit('click');await turn();
+   assert.match(ids['agent-pair-status'].textContent,/Connected/);await ids['agent-pair-cancel'].emit('click');await turn();
+   assert.match(ids['agent-pair-status'].textContent,/No active/);
  }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();Date.now=realNow;delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
 });

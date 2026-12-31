@@ -103,6 +103,21 @@ mod linux {
         /// under auth mutex per call. Native logout sets cancel; no retry.
         pub fn accept_approved<A,F>(self,cancel:&AtomicBool,approve_peer:A,read:F)->io::Result<()>
             where A:FnOnce(&PeerIdentity,Instant)->bool,F:FnMut(ReadOp)->Result<Value,ReadError>{
+            let accepted=self.take_approved(cancel,approve_peer)?;
+            desktop_mcp_broker::serve(accepted,cancel,MAX_SESSION,read)
+        }
+        /// Separate native-selected assigned agent mode. Reuses the exact same
+        /// one-shot peer observation and explicit human confirmation gate.
+        /// Never chooses mode, grant or operation from external connection data.
+        pub fn accept_approved_agent<A,F>(self,cancel:&AtomicBool,approve_peer:A,
+            grant:crate::desktop_mcp_agent_broker::GrantDescriptor,call:F)->io::Result<()>
+            where A:FnOnce(&PeerIdentity,Instant)->bool,
+                F:FnMut(crate::desktop_mcp_agent_broker::AgentRequest)->Result<Value,crate::desktop_mcp_agent_broker::AgentError> {
+            let accepted=self.take_approved(cancel,approve_peer)?;
+            crate::desktop_mcp_agent_broker::serve(accepted,cancel,grant,call)
+        }
+        fn take_approved<A>(self,cancel:&AtomicBool,approve_peer:A)->io::Result<UnixStream>
+            where A:FnOnce(&PeerIdentity,Instant)->bool {
             let Self{listener,socket,deadline}=self;
             let accepted=loop{
                 if cancel.load(Ordering::Acquire)||Instant::now()>=deadline{return Err(denied())}
@@ -118,7 +133,7 @@ mod linux {
             if cancel.load(Ordering::Acquire)||!approve_peer(&observed,confirm_deadline)
                 || Instant::now()>=confirm_deadline||cancel.load(Ordering::Acquire)
                 || peer(&accepted)?!=observed{return Err(denied())}
-            desktop_mcp_broker::serve(accepted,cancel,MAX_SESSION,read)
+            Ok(accepted)
         }
     }
 }

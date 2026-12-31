@@ -4,10 +4,15 @@ mod main_window;
 mod local_workspace_window;
 mod local_workspace_bridge;
 mod desktop_auth;
+mod desktop_session_vault;
 mod sdk_handoff;
 mod desktop_mcp_broker;
 mod desktop_mcp_external;
 mod local_mcp_pair;
+mod desktop_mcp_agent_broker;
+mod local_agent_grant;
+mod local_agent_pair;
+mod local_agent_worker;
 mod local_runtime_process;
 #[cfg(target_os="windows")]
 mod local_runtime_windows;
@@ -453,13 +458,30 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
 }
 
 fn main() {
-    let cold_deep = deep_link::argv(&std::env::args_os().collect::<Vec<_>>());
+    let argv=std::env::args_os().collect::<Vec<_>>();
+    let local_preview=startup::local_workspace_preview(&argv);
+    let cold_deep = deep_link::argv(&argv);
     let deep_inbox = deep_link::Inbox::default();
     let plugin_inbox = deep_inbox.clone();
     let setup_inbox = deep_inbox.clone();
     let _run_inbox = deep_inbox.clone();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
+            if local_preview {
+                if args.len()==1 || startup::local_workspace_preview(&args) {
+                    let handle=app.clone();
+                    let dispatch=handle.clone();
+                    let _=handle.run_on_main_thread(move||{
+                        if dispatch.get_webview_window(local_workspace_window::LABEL).is_some()
+                            && !dispatch.try_state::<Arc<startup::Startup>>().is_some_and(|gate|gate.pending()){
+                            local_workspace_window::show_preview(&dispatch);
+                        }
+                    });
+                }
+                // This cold profile never accepts a remote deep link.
+                return;
+            }
+            if startup::local_workspace_preview(&args){return;}
             if let Some(service) = deep_link::argv(&args) {
                 let q = plugin_inbox.clone();
                 let handle = app.clone();
@@ -480,15 +502,29 @@ fn main() {
             local_workspace_bridge::native_logout,
             local_workspace_bridge::local_create_run,
             local_workspace_bridge::local_delete_run,
+            local_workspace_bridge::local_review_details,
+            local_workspace_bridge::local_approve_gate,
+            local_workspace_bridge::local_review_stage,
             local_workspace_bridge::native_server_runs,
             local_workspace_bridge::native_cli,
+            local_workspace_bridge::native_session_resume,
+            local_workspace_bridge::native_session_remember,
+            local_workspace_bridge::native_session_forget,
             local_mcp_pair::native_mcp_start,
             local_mcp_pair::native_mcp_status,
             local_mcp_pair::native_mcp_decide,
             local_mcp_pair::native_mcp_cancel,
+            local_agent_pair::native_agent_mcp_prepare,
+            local_agent_pair::native_agent_mcp_confirm,
+            local_agent_pair::native_agent_mcp_status,
+            local_agent_pair::native_agent_mcp_decide,
+            local_agent_pair::native_agent_mcp_cancel,
         ])
         .setup(move |app| {
-            app.manage(local_workspace_bridge::Bridge::new());
+            app.manage(local_workspace_bridge::Bridge::new(app.path().app_local_data_dir().ok()));
+            // Return before constructing any remote-service state, windows
+            // or background monitors in the explicit bundled-only preview.
+            if local_preview {return local_workspace_window::setup_preview(app).map_err(Into::into);}
             let window_state = window_state::Store::open(app.path().app_config_dir().ok());
             let state = ShellState::new(cold_deep.unwrap_or_else(|| window_state.service()));
             let downloads = Arc::new(Mutex::new(downloads::Downloads::default()));
@@ -980,9 +1016,23 @@ fn main() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
-        .expect("Pidailey Desktop could not start");
+        .build(tauri::generate_context!());
+    let app=match app {
+        Ok(app)=>app,
+        Err(_) if local_preview=>{
+            eprintln!("Pidailey could not start its bundled workspace.");
+            std::process::exit(1);
+        }
+        Err(err)=>panic!("Pidailey Desktop could not start: {err}"),
+    };
     app.run(move |_handle, _event| {
+        if local_preview {
+            #[cfg(target_os="macos")]
+            if let tauri::RunEvent::Reopen {has_visible_windows:false,..}=&_event {
+                local_workspace_window::show_preview(_handle);
+            }
+            return;
+        }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Opened { urls } = &_event {
             if let Some(service) = deep_link::opened(urls) {

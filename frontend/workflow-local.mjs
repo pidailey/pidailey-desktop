@@ -1,28 +1,35 @@
 import {
   CATALOG, GRAPHS, AGENTS, AGENT_LABELS, GRAPH_LABELS,
   graphFor, graphLabel, buildCreateRequest, buildDeleteRequest, unavailableState,
-  normalizeState, normalizeServerRuns, normalizeMcpState, buildMcpDecision, pendingPairing, createTransport
+  normalizeState, normalizeServerRuns, normalizeMcpState, buildMcpDecision, pendingPairing, createTransport,
+  buildReviewTarget, normalizeReviewDetails, buildReviewDecision, reviewReceiptMatches,
+  buildAgentTarget, normalizeAgentPair, buildAgentPairDecision
 } from './workflow-local-model.mjs';
 
 const $=id=>document.getElementById(id);
 const dom=Object.fromEntries([
   'auth','auth-heading','auth-detail','pairing-display','pairing-code','pairing-countdown',
-  'sign-in','auth-refresh','auth-sign-out','workspace','frameworks','account-name','account-role','sign-out',
+  'sign-in','session-resume','auth-vault','auth-vault-detail','auth-session-action','auth-vault-status','workspace-vault','workspace-vault-detail','workspace-session-action','workspace-vault-status','auth-refresh','auth-sign-out','workspace','frameworks','account-name','account-role','sign-out',
   'context-name','workspace-heading','workspace-subtitle','refresh','native-cli','server-indicator','mcp-open','create-run','mode-local',
   'mode-server','workspace-notice','runs-section','runs-heading','run-count','run-search','run-list','run-empty',
   'create-dialog','create-form','run-id','format','run-type','topic-field','topic','reference-field',
   'reference-url','assignments','create-error','submit-create','delete-dialog','delete-description',
   'delete-error','cancel-delete','confirm-delete',
+  'agent-mcp-open','agent-pair-dialog','agent-pair-close','agent-pair-status','agent-pair-scope','agent-pair-run','agent-pair-stage','agent-pair-agent','agent-pair-attempt','agent-pair-command-panel','agent-pair-command-label','agent-pair-command','agent-pair-select','agent-pair-peer','agent-pair-executable','agent-pair-pid','agent-pair-parent','agent-pair-parent-pid','agent-pair-error','agent-pair-refresh','agent-pair-reject','agent-pair-approve','agent-pair-cancel',
+  'review-dialog','review-heading','review-close','review-cancel','review-context','review-status','review-info','review-agent','review-attempt','review-digest','review-artifacts','review-gate-field','review-gate-label','review-gates','review-confirm','review-error','review-reject','review-approve',
   'mcp-dialog','mcp-close','mcp-status','mcp-command-panel','mcp-command-label','mcp-command','mcp-select','mcp-peer',
   'mcp-peer-executable','mcp-peer-pid','mcp-parent-executable','mcp-parent-pid','mcp-error','mcp-refresh','mcp-start','mcp-deny','mcp-approve','mcp-cancel'
 ].map(id=>[id,$(id)]));
 const transport=createTransport(globalThis.__TAURI_INTERNALS__);
 const statusLabels=Object.freeze({local_pending:'Waiting',local_review_complete:'Reviewed locally',assigned:'Waiting',in_progress:'In progress',awaiting_review:'Awaiting review',approved_local:'Reviewed locally',rejected_local:'Review rejected'});
 let state=unavailableState(),mode='local',framework='video',busy=false,reading=false;
-let sessionMarker=null,opNotice='',deleteTarget=null;
+let sessionMarker=null,opNotice='',deleteTarget=null,vaultNotice='';
 let serverSnapshot=null,serverReading=false,serverEpoch=0;
 let freshUntil=0,freshTimer=null,sessionNeedsRefresh=false,lastForegroundCheck=0,initialReadAttempted=false;
+let firstConnectionObserved=false,firstDisplayRetryUsed=false,firstDisplayRetryQueued=false;
 let authDeadline=0,authCode=null,pollTimer=null,lastPoll=0,pollCount=0;
+let agentPairView=null,agentPairTarget=null,agentPairBusy=false,agentPairEpoch=0,agentPairDeadline=0,agentPairTimer=null,agentPairLastStatus=0,agentPairPollCount=0,agentPairDecision=null,agentPairError="";
+let reviewTarget=null,reviewKind=null,reviewDetails=null,reviewEpoch=0,reviewBusy=false;
 let mcpView=null,mcpBusy=false,mcpEpoch=0,mcpTimer=null,mcpDeadline=0,mcpError='',mcpLastStatus=0,mcpPollCount=0,mcpLocalDecision=null;
 
 function clearFreshTimer(){clearTimeout(freshTimer);freshTimer=null;}
@@ -67,10 +74,28 @@ function schedulePending(){
    schedulePending();
  },1000);
 }
+function availableSavedSession(){return state.connected&&!state.authenticated&&!state.authPending&&!sessionNeedsRefresh&&state.savedSessionAvailable;}
+function renderVault(){
+ const saved=availableSavedSession();
+ const available=state.authenticated&&state.sessionVaultAvailable;
+ const workspace=available&&state.workspaceAccess;
+ const auth=available&&!state.workspaceAccess||saved;
+ dom['session-resume'].hidden=!saved;
+ dom['session-resume'].disabled=busy||reading;
+ for(const [prefix,visible] of [['auth',auth],['workspace',workspace]]){
+   dom[prefix+'-vault'].hidden=!visible;
+   dom[prefix+'-session-action'].hidden=!visible;
+   dom[prefix+'-session-action'].disabled=busy||reading;
+   dom[prefix+'-vault-detail'].textContent=visible?(saved?'A saved session is available on this device. It must be verified before access.':state.sessionRemembered?'Session saved on this device.':'Optional: save your session securely on this device. Only use this on a trusted device.'):'';
+   dom[prefix+'-session-action'].textContent=saved||state.sessionRemembered?'Forget saved session':'Remember this device';
+   dom[prefix+'-vault-status'].textContent=(prefix==='workspace')===(state.authenticated&&state.workspaceAccess)?vaultNotice:'';
+ }
+}
 function renderAuth(){
+ renderVault();
  const allowed=state.authenticated&&state.workspaceAccess;
  dom.auth.hidden=allowed;dom.workspace.hidden=!allowed;
- if(!allowed){dom['native-cli'].hidden=true;dom['mcp-open'].hidden=true;}
+ if(!allowed){dom['native-cli'].hidden=true;dom['mcp-open'].hidden=true;dom['agent-mcp-open'].hidden=true;}
  if(state.authenticated){clearPending();dom['pairing-display'].hidden=true;dom['pairing-code'].textContent='';dom['pairing-countdown'].textContent='';}
  if(allowed){dom['auth-sign-out'].hidden=true;dom['auth-detail'].textContent='';return;}
  const waiting=!state.authenticated&&state.authPending&&authDeadline>Date.now()&&authCode!==null&&pollCount<120;
@@ -98,6 +123,7 @@ function renderAuth(){
  dom['auth-detail'].textContent=detail;
  dom['sign-in'].hidden=!transport.available||waiting||!state.connected||state.authenticated||sessionNeedsRefresh;
  dom['sign-in'].disabled=busy||reading;
+ dom['sign-in'].className=availableSavedSession()?'':'primary';
  dom['auth-refresh'].hidden=!transport.available;
  dom['auth-refresh'].disabled=busy||reading;
  dom['auth-sign-out'].hidden=!transport.available||!(state.authenticated||state.authPending||sessionNeedsRefresh);
@@ -112,7 +138,7 @@ function node(tag,cls,text){
  const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=String(text);return el;
 }
 function clearServer(){serverEpoch++;serverSnapshot=null;serverReading=false;}
-function setFramework(id){if(!CATALOG.some(f=>f.id===id)||framework===id)return;framework=id;clearServer();dom['run-search'].value='';opNotice='';renderWorkspace();if(mode==='server'&&framework==='video')void refreshServer();}
+function setFramework(id){if(!CATALOG.some(f=>f.id===id)||framework===id)return;framework=id;clearServer();clearReview(true);clearAgentPair(true);dom['run-search'].value='';opNotice='';renderWorkspace();if(mode==='server'&&framework==='video')void refreshServer();}
 function rebuildFrameworks(){
  const fragment=document.createDocumentFragment();
  for(const f of CATALOG){
@@ -141,7 +167,29 @@ function renderLocalRuns(){
       del.setAttribute('aria-label',`Delete ${run.runId}`);
       del.addEventListener('click',()=>openDelete(run));side.append(del);
    }
-   card.append(info,side);f.append(card);
+   card.append(info,side);
+   if(run.reviewActions.length){
+      const actions=node('div','review-actions');
+      for(const action of run.reviewActions){
+        const row=node('div','review-action');
+        row.append(node('span','muted',GRAPHS[run.graph].find(s=>s.id===action.stageId).label));
+        const b=node('button',action.kind==='preclaim'?'':'primary',action.kind==='preclaim'?'Review gate':'Review stage');
+        b.type='button';b.disabled=busy||reading||reviewBusy;b.addEventListener('click',()=>openReview(run,action));
+        row.append(b);actions.append(row);
+      }
+      card.append(actions);
+   }
+   if(state.agentMcpAvailable&&run.agentActions.length){
+      const actions=node('div','review-actions');
+      for(const action of run.agentActions){
+        const row=node('div','review-action');
+        row.append(node('span','muted',GRAPHS[run.graph].find(s=>s.id===action.stageId).label+' · '+AGENT_LABELS[action.agentId]));
+        const b=node('button','','Pair agent');b.type='button';b.disabled=busy||reading;
+        b.addEventListener('click',()=>openAgentPair(run,action));row.append(b);actions.append(row);
+      }
+      card.append(actions);
+   }
+   f.append(card);
  }
  dom['run-list'].replaceChildren(f);
  dom['run-empty'].hidden=rows.length!==0;
@@ -195,6 +243,8 @@ function renderWorkspace(){
  dom['native-cli'].disabled=busy||reading;
  dom['mcp-open'].hidden=!(state.mcpAvailable&&state.localAvailable&&mode==='local');
  dom['mcp-open'].disabled=busy||reading;
+ dom['agent-mcp-open'].hidden=!(state.agentMcpAvailable&&state.localAvailable&&mode==='local');
+ dom['agent-mcp-open'].disabled=busy||reading;
  dom['sign-out'].disabled=busy||reading;
  const localReady=mode==='local'&&selected.available&&state.localAvailable;
  const serverReady=mode==='server'&&selected.available&&serverSnapshot!==null;
@@ -220,6 +270,7 @@ function renderWorkspace(){
 }
 function applyState(raw){
  const next=normalizeState(raw);
+ if(next.connected)firstConnectionObserved=true;
  // Never retain prior account/run data through disconnection or sign-out.
  const marker=next.authenticated?JSON.stringify([next.account,next.sessionGeneration,next.workspaceAccess]):null;
  if(next.authenticated){
@@ -236,11 +287,14 @@ function applyState(raw){
    clearFreshTimer();
  }
  if(marker!==sessionMarker){
-   mode='local';framework='video';opNotice='';dom['run-search'].value='';deleteTarget=null;clearServer();clearMcp(true);
+   vaultNotice='';
+   mode='local';framework='video';opNotice='';dom['run-search'].value='';deleteTarget=null;clearServer();clearMcp(true);clearReview(true);clearAgentPair(true);
    if(dom['create-dialog'].open)dom['create-dialog'].close();
    if(dom['delete-dialog'].open)dom['delete-dialog'].close();
  }
  if(!next.mcpAvailable||!next.localAvailable||!next.workspaceAccess)clearMcp(true);
+ if(!next.agentMcpAvailable||!next.localAvailable||!next.workspaceAccess)clearAgentPair(true);
+ if(reviewTarget&&!reviewTargetCurrent(next))clearReview(true);
  if(marker!==sessionMarker||!next.authenticated||!next.workspaceAccess){
    dom['run-list'].replaceChildren();dom['run-count'].textContent='';dom['run-empty'].textContent='';
    dom['account-name'].textContent='';dom['account-role'].textContent='';dom['server-indicator'].dataset.status='unknown';dom['server-indicator'].setAttribute('aria-label','Server status unknown');
@@ -252,7 +306,7 @@ function applyState(raw){
  sessionMarker=marker;state=next;
  if(next.authPending&&next.pairing)setAuthDeadline(next.pairing);
  else if(!next.authPending)clearPending();
- renderAuth();renderWorkspace();schedulePending();scheduleFreshExpiry();
+ renderAuth();renderWorkspace();if(dom['agent-pair-dialog'].open)renderAgentPair();schedulePending();scheduleFreshExpiry();
 }
 async function refreshState(showError=true){
  if(reading||document.visibilityState!=='visible')return false;
@@ -274,7 +328,16 @@ async function refreshState(showError=true){
    applyState(null);
    if(showError)dom['auth-detail'].textContent='The native workspace did not respond. Refresh or reopen Pidailey.';
    return false;
- }finally{reading=false;renderAuth();renderWorkspace();}
+ }finally{
+   reading=false;renderAuth();renderWorkspace();
+   // The native preview is initially hidden while its bundled page loads.
+   // Some WebViews signal visibility before the first IPC settles; consume
+   // at most one explicit foreground event if that first call failed.
+   if(firstDisplayRetryQueued){
+     firstDisplayRetryQueued=false;
+     if(!firstConnectionObserved&&!firstDisplayRetryUsed&&document.visibilityState==='visible'&&!busy)foregroundReturn();
+   }
+ }
 }
 async function refreshServer(){
  if(!freshWorkspace()||framework!=='video'||mode!=='server'||serverReading||document.visibilityState!=='visible')return;
@@ -302,9 +365,38 @@ async function refreshView(){
  const confirmed=await refreshState();
  if(confirmed&&mode==='server')await refreshServer();
 }
+async function sessionAction(action){
+ if(busy||reading||document.visibilityState!=='visible'||!transport.available)return;
+ const signedOut=availableSavedSession();
+ const verified=!signedOut&&freshAccount()&&state.sessionVaultAvailable;
+ if(action==='resume'?!signedOut:action==='remember'?(!verified||state.sessionRemembered):action==='forget'?(!signedOut&&(!verified||!state.sessionRemembered)):true)return;
+ const marker=sessionMarker;
+ vaultNotice='';busy=true;renderAuth();renderWorkspace();
+ let commandOk=false;
+ try{await transport.call('native_session_'+action);commandOk=true;}
+ catch{/* native readback is authoritative; errors are not exposed */}
+ finally{
+   // Always read the native state after the user command. No tokens, implied
+   // restoration or retry loop. A hidden return must not reveal account data.
+   const visible=document.visibilityState==='visible';
+   if(!visible){sessionNeedsRefresh=true;applyState(null);}
+   const confirmed=visible&&await refreshState(false);
+   if(action==='resume'){
+     if(!confirmed||!state.authenticated)vaultNotice='Saved session could not be verified. Refresh or sign in again.';
+   }else if(action==='remember'){
+     if(marker===sessionMarker&&confirmed&&state.sessionRemembered&&commandOk)vaultNotice='Session saved on this device.';
+     else if(marker===sessionMarker||!state.authenticated)vaultNotice='Session storage could not be confirmed.';
+   }else{
+     const sameAccount=marker===sessionMarker||!state.authenticated;
+     if(sameAccount&&confirmed&&commandOk&&(!state.authenticated||state.sessionVaultAvailable)&&!state.sessionRemembered&&!state.savedSessionAvailable)vaultNotice='Saved session is no longer available.';
+     else if(sameAccount)vaultNotice='Forgetting the saved session could not be confirmed.';
+   }
+   busy=false;renderAuth();renderWorkspace();
+ }
+}
 async function signIn(){
  if(busy||reading||state.authenticated||sessionNeedsRefresh||!transport.available||document.visibilityState!=='visible')return;
- busy=true;renderAuth();
+ busy=true;vaultNotice='';renderAuth();
  try{
    const reply=await transport.call('native_login');
    const pairing=pendingPairing(reply);
@@ -319,7 +411,7 @@ async function signIn(){
 }
 async function signOut(){
  if(busy||reading||!(state.authenticated||state.authPending||sessionNeedsRefresh)||document.visibilityState!=='visible')return;
- busy=true;clearPending();applyState(null);
+ busy=true;vaultNotice='';clearPending();applyState(null);
  try{await transport.call('native_logout');sessionNeedsRefresh=false;}
  catch{ /* do not restore or leak previous cached data */ }
  finally{busy=false;await refreshState();if(state.authenticated)setNotice('Sign-out was not confirmed. Please try again.');}
@@ -335,6 +427,213 @@ async function openCli(){
    if(state.authenticated)setNotice('Terminal launch requested.');
  }catch{await refreshState(false);if(state.authenticated)setNotice('The native SDK terminal could not be opened.');}
  finally{busy=false;renderAuth();renderWorkspace();}
+}
+const gateLabel=gate=>({topic:'Topic',storyline:'Storyline',render:'Render',final:'Final review'})[gate]??'Local gate';
+function reviewTargetCurrent(candidate=state){
+ if(!reviewTarget||!candidate.workspaceAccess||!candidate.localAvailable)return false;
+ const run=candidate.runs.find(r=>r.runId===reviewTarget.runId);
+ const action=run?.reviewActions.find(a=>a.stageId===reviewTarget.stageId&&a.kind===reviewKind&&a.expectedAttempt===reviewTarget.expectedAttempt);
+ const exact=buildReviewTarget(run,action);
+ return !!exact&&JSON.stringify(exact)===JSON.stringify(reviewTarget);
+}
+function clearReview(close=false){
+ reviewEpoch++;reviewTarget=null;reviewKind=null;reviewDetails=null;reviewBusy=false;
+ dom['review-info'].hidden=true;dom['review-confirm'].checked=false;
+ for(const id of ['review-context','review-status','review-agent','review-attempt','review-digest','review-gate-label','review-error'])dom[id].textContent='';
+ dom['review-artifacts'].replaceChildren();dom['review-gates'].replaceChildren();
+ dom['review-approve'].hidden=true;dom['review-reject'].hidden=true;dom['review-gate-field'].hidden=true;
+ if(close&&dom['review-dialog'].open)dom['review-dialog'].close();
+}
+function reviewAllowed(){return freshWorkspace()&&state.localAvailable&&mode==='local'&&framework==='video'&&document.visibilityState==='visible'&&reviewTargetCurrent();}
+function updateReviewButtons(){
+ const gates=[...dom['review-gates'].querySelectorAll('input')].filter(i=>i.checked).map(i=>i.value);
+ const confirmed=dom['review-confirm'].checked===true;
+ dom['review-approve'].hidden=!reviewDetails?.canApprove;
+ dom['review-reject'].hidden=!reviewDetails?.canReject;
+ dom['review-approve'].disabled=reviewBusy||busy||!buildReviewDecision(reviewDetails,'approve',confirmed,gates);
+ dom['review-reject'].disabled=reviewBusy||busy||!buildReviewDecision(reviewDetails,'reject',confirmed,[]);
+ dom['review-close'].disabled=reviewBusy||busy;dom['review-cancel'].disabled=reviewBusy||busy;
+}
+function showReviewDetails(details){
+ reviewDetails=details;
+ dom['review-status'].textContent=details.manifestIntegrity==='verified'?'Native artifact metadata verified.':'Artifact integrity could not be verified. Approval is unavailable.';
+ dom['review-info'].hidden=false;
+ dom['review-agent'].textContent=AGENT_LABELS[details.agent];
+ dom['review-attempt'].textContent=String(details.target.expectedAttempt);
+ dom['review-digest'].textContent=details.reviewSha;
+ const files=document.createDocumentFragment();
+ for(const a of details.artifacts){
+   const item=node('div','review-artifact');
+   const title=node('strong','',a.name);
+   const stage=GRAPHS[details.target.graph].find(s=>s.id===a.stageId)?.label??a.stageId;
+   item.append(title,node('p','muted tiny',a.role+' · '+stage+' · '+a.source+' · '+a.sizeBytes.toLocaleString()+' bytes'),node('code','',a.sha256));
+   files.append(item);
+ }
+ if(!details.artifacts.length)files.append(node('p','muted tiny','No dependency artifact metadata for this gate.'));
+ dom['review-artifacts'].replaceChildren(files);
+ const gateField=details.kind==='preclaim'||details.requiredReviewGates.length>0;
+ dom['review-gate-field'].hidden=!gateField;
+ dom['review-gate-label'].textContent=details.kind==='preclaim'?gateLabel(details.requiredGate)+' approval':'Confirm required review gates';
+ const checks=document.createDocumentFragment();
+ if(details.kind==='review')for(const gate of details.requiredReviewGates){
+   const label=node('label','review-check'),check=node('input');
+   check.type='checkbox';check.value=gate;check.checked=false;check.addEventListener('change',updateReviewButtons);
+   label.append(check,node('span','',gateLabel(gate)));checks.append(label);
+ }
+ dom['review-gates'].replaceChildren(checks);dom['review-confirm'].checked=false;
+ updateReviewButtons();
+}
+async function openReview(run,action){
+ if(busy||reading||reviewBusy||!freshWorkspace()||mode!=='local'||framework!=='video'||document.visibilityState!=='visible')return;
+ const target=buildReviewTarget(run,action);if(!target)return;
+ clearReview(false);reviewTarget=target;reviewKind=action.kind;
+ if(!reviewAllowed()){clearReview(false);return;}
+ const marker=sessionMarker,epoch=reviewEpoch;
+ dom['review-heading'].textContent=action.kind==='preclaim'?'Approve local gate':'Review local stage';
+ dom['review-context'].textContent=run.runId+' · '+GRAPHS[run.graph].find(s=>s.id===target.stageId).label;
+ dom['review-status'].textContent='Checking the exact local attempt…';
+ reviewBusy=true;dom['review-dialog'].showModal();updateReviewButtons();
+ try{
+   const raw=await transport.call('local_review_details',target);
+   if(epoch!==reviewEpoch||marker!==sessionMarker||!reviewAllowed())return;
+   const details=normalizeReviewDetails(raw,target,action.kind);
+   if(details)showReviewDetails(details);
+   else dom['review-status'].textContent='The exact review details could not be verified. Close and refresh.';
+ }catch{
+   if(epoch===reviewEpoch&&marker===sessionMarker){
+     dom['review-status'].textContent='Review unavailable or changed. Close and refresh.';
+   }
+ }finally{if(epoch===reviewEpoch){reviewBusy=false;updateReviewButtons();}}
+}
+async function submitReview(decision){
+ if(!reviewDetails||reviewBusy||busy||reading||!reviewAllowed())return;
+ const gates=decision==='approve'?[...dom['review-gates'].querySelectorAll('input')].filter(i=>i.checked).map(i=>i.value):[];
+ const op=buildReviewDecision(reviewDetails,decision,dom['review-confirm'].checked===true,gates);
+ if(!op)return;
+ const marker=sessionMarker,epoch=reviewEpoch;
+ busy=true;reviewBusy=true;dom['review-error'].textContent='';updateReviewButtons();renderWorkspace();
+ let receipt=false;
+ try{receipt=reviewReceiptMatches(await transport.call(op.command,op.request),op);}
+ catch{/* no retry or acceptance from unverified command */}
+ finally{
+   const confirmed=document.visibilityState==='visible'&&await refreshState(false);
+   const row=state.runs.find(r=>r.runId===op.request.runId&&r.graph===op.request.graph&&r.runInstance===op.request.runInstance);
+   const exact=receipt&&confirmed&&marker===sessionMarker&&row?.revision===op.request.expectedRevision+1;
+   if(exact){clearReview(true);setNotice(decision==='approve'?'Local approval confirmed.':'Local rejection confirmed.');}
+   else if(epoch===reviewEpoch&&marker===sessionMarker&&dom['review-dialog'].open){
+     reviewDetails=null;dom['review-info'].hidden=true;dom['review-confirm'].checked=false;
+     dom['review-error'].textContent='Decision could not be verified. Close and refresh before another review.';
+   }else if(confirmed&&marker===sessionMarker)setNotice('Decision could not be verified. Review the current run before retrying.');
+   busy=false;if(epoch===reviewEpoch){reviewBusy=false;updateReviewButtons();}renderAuth();renderWorkspace();
+ }
+}
+function clearAgentPairTimer(){clearTimeout(agentPairTimer);agentPairTimer=null;}
+function clearAgentPair(close=false){
+ clearAgentPairTimer();agentPairEpoch++;agentPairView=null;agentPairTarget=null;agentPairBusy=false;
+ agentPairDeadline=0;agentPairLastStatus=0;agentPairPollCount=0;agentPairDecision=null;agentPairError='';
+ dom['agent-pair-command'].value='';dom['agent-pair-command-panel'].hidden=true;dom['agent-pair-scope'].hidden=true;dom['agent-pair-peer'].hidden=true;
+ for(const id of ['agent-pair-status','agent-pair-run','agent-pair-stage','agent-pair-agent','agent-pair-attempt','agent-pair-executable','agent-pair-pid','agent-pair-parent','agent-pair-parent-pid','agent-pair-error'])dom[id].textContent='';
+ for(const id of ['agent-pair-approve','agent-pair-reject','agent-pair-cancel'])dom[id].hidden=true;
+ if(close&&dom['agent-pair-dialog'].open)dom['agent-pair-dialog'].close();
+}
+function agentPairAllowed(){return freshWorkspace()&&state.localAvailable&&state.agentMcpAvailable&&mode==='local'&&framework==='video'&&document.visibilityState==='visible';}
+function agentTargetCurrent(candidate,phase){
+ if(!candidate)return false;
+ const run=state.runs.find(r=>r.runId===candidate.runId&&r.graph===candidate.graph&&r.runInstance===candidate.runInstance);
+ if(!run)return false;
+ if(phase==='active')return run.revision>=candidate.expectedRevision;
+ const action=run.agentActions.find(a=>a.stageId===candidate.stageId&&a.agentId===candidate.agentId&&a.attempt===candidate.attempt);
+ const target=buildAgentTarget(run,action);
+ return !!target&&JSON.stringify(target)===JSON.stringify(candidate);
+}
+function renderAgentPair(){
+ if(!dom['agent-pair-dialog'].open)return;
+ const v=agentPairView,phase=v?.phase,expired=!!v&&phase!=='ended'&&agentPairDeadline<=Date.now();
+ const current=v?.target&&agentTargetCurrent(v.target,phase);
+ const seconds=Math.max(0,Math.ceil((agentPairDeadline-Date.now())/1000));
+ const confirm=phase==='confirmScope',peer=phase==='approvePeer';
+ const decision=confirm?v?.confirmationId:peer?v?.attemptId:null;
+ const pending=!!decision&&(agentPairDecision===decision||v.decisionPending);
+ const actionable=(confirm||peer)&&!expired&&current&&!pending;
+ const unavailableTarget=v?.target&&!current;
+ dom['agent-pair-status'].textContent=agentPairBusy&&!v?'Checking local agent pairing…':expired?'Pairing status expired. Refresh to check.':
+   unavailableTarget?'The selected task has changed. Cancel or refresh pairing.':
+   confirm?`Confirm this exact local task scope · ${seconds}s`:phase==='waiting'?`Waiting for the selected external client · ${seconds}s`:
+   peer?(pending?'Peer decision submitted; waiting for native verification.':`Client identity requests approval · ${seconds}s`):
+   phase==='active'?'Connected · Assigned local agent':phase==='ended'?'No active assigned-agent connection.':'Agent pairing unavailable. Refresh or cancel to check.';
+ const show=!!v?.target&&current&&!expired;
+ dom['agent-pair-scope'].hidden=!show;
+ dom['agent-pair-run'].textContent=show?v.target.runId:'';
+ dom['agent-pair-stage'].textContent=show?GRAPHS[v.target.graph].find(s=>s.id===v.target.stageId).label:'';
+ dom['agent-pair-agent'].textContent=show?AGENT_LABELS[v.target.agentId]:'';
+ dom['agent-pair-attempt'].textContent=show?String(v.target.attempt):'';
+ const command=show&&phase==='waiting'?v.command:null;
+ dom['agent-pair-command-panel'].hidden=!command;dom['agent-pair-command'].value=command??'';
+ dom['agent-pair-command-label'].textContent=v?.commandKind==='config'?'MCP client configuration':'Companion command';
+ const showPeer=show&&peer&&v.peer;
+ dom['agent-pair-peer'].hidden=!showPeer;
+ for(const [id,key] of [['agent-pair-executable','executable'],['agent-pair-pid','pid'],['agent-pair-parent','parentExecutable'],['agent-pair-parent-pid','parentPid']])dom[id].textContent=showPeer?(v.peer[key]??''):'';
+ dom['agent-pair-approve'].hidden=!actionable;dom['agent-pair-reject'].hidden=!actionable;
+ dom['agent-pair-approve'].textContent=confirm?'Confirm scope':'Approve connection';
+ dom['agent-pair-reject'].textContent=confirm?'Reject scope':'Reject connection';
+ dom['agent-pair-cancel'].hidden=phase==='ended';
+ dom['agent-pair-cancel'].textContent=phase==='active'?'Disconnect':'Cancel pairing';
+ dom['agent-pair-error'].textContent=agentPairError;
+ for(const id of ['agent-pair-approve','agent-pair-reject','agent-pair-cancel','agent-pair-refresh'])dom[id].disabled=agentPairBusy;
+}
+function setAgentPair(raw){
+ const next=normalizeAgentPair(raw,agentPairTarget);
+ if(!next){agentPairView=null;agentPairDeadline=0;agentPairError='Native pairing response could not be verified.';return false;}
+ if(next.target&&!agentTargetCurrent(next.target,next.phase)){agentPairView=next;agentPairError='The selected task has changed.';agentPairDeadline=Date.now();return false;}
+ const changed=next.phase!==agentPairView?.phase||next.attemptId!==agentPairView?.attemptId||next.confirmationId!==agentPairView?.confirmationId;
+ if(changed){agentPairDecision=null;agentPairPollCount=0;}
+ if(next.target)agentPairTarget=next.target;else agentPairTarget=null;
+ if(next.phase!=='ended'){
+   const deadline=Date.now()+next.expiresIn*1000;
+   agentPairDeadline=changed?deadline:Math.min(agentPairDeadline,deadline);
+ }else agentPairDeadline=0;
+ agentPairView=next;agentPairError='';return true;
+}
+function scheduleAgentPair(){
+ clearAgentPairTimer();
+ if(document.visibilityState!=='visible'||!dom['agent-pair-dialog'].open||!agentPairView||
+    !['confirmScope','waiting','approvePeer'].includes(agentPairView.phase)||agentPairDeadline<=Date.now()||agentPairPollCount>=32)return;
+ agentPairTimer=setTimeout(()=>{
+    agentPairTimer=null;
+    if(!dom['agent-pair-dialog'].open||!agentPairAllowed())return;
+    renderAgentPair();
+    if(agentPairDeadline<=Date.now())return;
+    if(!agentPairBusy&&Date.now()-agentPairLastStatus>=4000){agentPairPollCount++;void agentPairRequest('native_agent_mcp_status');}
+    else scheduleAgentPair();
+ },1000);
+}
+async function agentPairRequest(command,request){
+ if(!dom['agent-pair-dialog'].open||agentPairBusy||!agentPairAllowed())return;
+ const marker=sessionMarker,epoch=agentPairEpoch;agentPairBusy=true;renderAgentPair();
+ if(command==='native_agent_mcp_status')agentPairLastStatus=Date.now();
+ try{
+   const raw=await transport.call(command,request);
+   if(epoch!==agentPairEpoch||marker!==sessionMarker||!dom['agent-pair-dialog'].open||!agentPairAllowed())return;
+   setAgentPair(raw);agentPairLastStatus=Date.now();
+ }catch{
+   if(epoch===agentPairEpoch&&marker===sessionMarker){
+      agentPairView=null;agentPairDeadline=0;agentPairError='Native agent pairing could not be verified. Refresh or cancel pairing.';
+   }
+ }finally{if(epoch===agentPairEpoch){agentPairBusy=false;renderAgentPair();scheduleAgentPair();}}
+}
+async function openAgentPair(run=null,action=null){
+ if(busy||reading||!agentPairAllowed()||dom['mcp-dialog'].open)return;
+ const target=run?buildAgentTarget(run,action):null;
+ if(run&&!target)return;
+ clearAgentPair(false);agentPairTarget=target;
+ dom['agent-pair-dialog'].showModal();
+ await agentPairRequest(target?'native_agent_mcp_prepare':'native_agent_mcp_status',target??undefined);
+}
+function agentPairDecisionClick(approve){
+ const v=agentPairView,id=v?.phase==='confirmScope'?v.confirmationId:v?.attemptId;
+ if(agentPairBusy||!agentPairAllowed()||agentPairDeadline<=Date.now()||!agentTargetCurrent(v?.target,v?.phase)||agentPairDecision===id)return;
+ const op=buildAgentPairDecision(v,approve);
+ if(op){agentPairDecision=id;renderAgentPair();void agentPairRequest(op.command,op.request);}
 }
 function clearMcpTimer(){clearTimeout(mcpTimer);mcpTimer=null;}
 function clearMcp(closeDialog=false){
@@ -416,7 +715,7 @@ async function mcpRequest(command,request){
  }
 }
 function openMcp(){
- if(!mcpAllowed()||busy||reading)return;
+ if(!mcpAllowed()||busy||reading||dom['agent-pair-dialog'].open)return;
  clearMcp(false);dom['mcp-dialog'].showModal();void mcpRequest('native_mcp_status');
 }
 function mcpDecision(approve){
@@ -495,14 +794,32 @@ async function deleteRun(){
    if(dom['delete-dialog'].open)dom['delete-error'].textContent='Native workspace did not confirm deletion. No retry was sent.';
  }finally{busy=false;dom['confirm-delete'].disabled=false;dom['cancel-delete'].disabled=false;renderAuth();renderWorkspace();}
 }
-function setMode(next){if(busy||!freshWorkspace()||mode===next)return;mode=next;clearServer();clearMcp(true);opNotice='';dom['run-search'].value='';renderWorkspace();if(next==='server'&&framework==='video')void refreshServer();}
+function setMode(next){if(busy||!freshWorkspace()||mode===next)return;mode=next;clearServer();clearMcp(true);clearReview(true);clearAgentPair(true);opNotice='';dom['run-search'].value='';renderWorkspace();if(next==='server'&&framework==='video')void refreshServer();}
 rebuildFrameworks();
 dom['sign-in'].addEventListener('click',signIn);
+dom['session-resume'].addEventListener('click',()=>sessionAction('resume'));
+dom['auth-session-action'].addEventListener('click',()=>sessionAction(availableSavedSession()||state.sessionRemembered?'forget':'remember'));
+dom['workspace-session-action'].addEventListener('click',()=>sessionAction(state.sessionRemembered?'forget':'remember'));
 dom['auth-refresh'].addEventListener('click',()=>refreshState());
 dom['auth-sign-out'].addEventListener('click',signOut);
 dom['refresh'].addEventListener('click',refreshView);
 dom['native-cli'].addEventListener('click',openCli);
 dom['mcp-open'].addEventListener('click',openMcp);
+dom['agent-mcp-open'].addEventListener('click',()=>openAgentPair());
+dom['agent-pair-close'].addEventListener('click',()=>dom['agent-pair-dialog'].close());
+dom['agent-pair-dialog'].addEventListener('close',()=>clearAgentPair(false));
+dom['agent-pair-refresh'].addEventListener('click',()=>{void agentPairRequest('native_agent_mcp_status');});
+dom['agent-pair-reject'].addEventListener('click',()=>agentPairDecisionClick(false));
+dom['agent-pair-approve'].addEventListener('click',()=>agentPairDecisionClick(true));
+dom['agent-pair-cancel'].addEventListener('click',()=>{void agentPairRequest('native_agent_mcp_cancel');});
+dom['agent-pair-select'].addEventListener('click',()=>{if(agentPairAllowed()&&dom['agent-pair-command'].value)dom['agent-pair-command'].select();});
+dom['review-confirm'].addEventListener('change',updateReviewButtons);
+dom['review-close'].addEventListener('click',()=>{if(!reviewBusy&&!busy)dom['review-dialog'].close();});
+dom['review-cancel'].addEventListener('click',()=>{if(!reviewBusy&&!busy)dom['review-dialog'].close();});
+dom['review-dialog'].addEventListener('cancel',event=>{if(reviewBusy||busy)event.preventDefault();});
+dom['review-dialog'].addEventListener('close',()=>clearReview(false));
+dom['review-approve'].addEventListener('click',()=>submitReview('approve'));
+dom['review-reject'].addEventListener('click',()=>submitReview('reject'));
 dom['mcp-close'].addEventListener('click',()=>dom['mcp-dialog'].close());
 dom['mcp-dialog'].addEventListener('close',()=>clearMcp(false));
 dom['mcp-select'].addEventListener('click',()=>{if(mcpAllowed()&&dom['mcp-command'].value)dom['mcp-command'].select();});
@@ -528,6 +845,8 @@ document.addEventListener('visibilitychange',()=>{
  if(document.visibilityState==='visible'){
    foregroundReturn();
  }else{
+   firstDisplayRetryQueued=false;
+   clearReview(true);clearAgentPair(true);
    clearTimeout(pollTimer);pollTimer=null;clearFreshTimer();
    if(serverReading){clearServer();renderWorkspace();}
    clearMcpTimer();
@@ -535,7 +854,14 @@ document.addEventListener('visibilitychange',()=>{
  }
 });
 function foregroundReturn(){
- if(document.visibilityState!=='visible'||busy||reading)return;
+ if(document.visibilityState!=='visible'||busy)return;
+ if(reading){
+   if(!firstConnectionObserved&&!firstDisplayRetryUsed&&initialReadAttempted)firstDisplayRetryQueued=true;
+   return;
+ }
+ if(!firstConnectionObserved&&!firstDisplayRetryUsed&&initialReadAttempted&&!state.connected){
+   firstDisplayRetryUsed=true;lastForegroundCheck=Date.now();void refreshState(false);return;
+ }
  if(state.authenticated&&Date.now()>=freshUntil)expireVerified();
  if(dom['mcp-dialog'].open&&mcpView?.phase!=='active'&&mcpAllowed()){
    if(!mcpBusy&&Date.now()-mcpLastStatus>=4000){void mcpRequest('native_mcp_status');}

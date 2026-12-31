@@ -65,6 +65,11 @@ impl Preferences {
         let appearance=if s.value.high_contrast{"High contrast local panels"}else{"OLED black local panels"};
         format!("Activity: {activity}\nAppearance: {appearance}\n{}\n{}",hardware_acceleration_summary(),s.notice).trim_end().to_owned()
     }
+    pub fn local_preview_summary(&self)->String{
+        let Ok(s)=self.state.lock()else{return "Preferences unavailable".into()};
+        let appearance=if s.value.high_contrast{"High contrast settings panel"}else{"OLED black settings panel"};
+        format!("Appearance: {appearance}\n{}\nBackground website monitoring: not started in this profile.\n{}",hardware_acceleration_summary(),s.notice).trim_end().to_owned()
+    }
     pub fn set_resource_saving(&self,enabled:bool)->bool{self.set(|v|v.resource_saving=enabled)}
     pub fn set_high_contrast(&self,enabled:bool)->bool{self.set(|v|v.high_contrast=enabled)}
     fn set(&self,apply:impl FnOnce(&mut Record))->bool{
@@ -88,6 +93,9 @@ mod tests {
         let prefs=Preferences::load(Some(dir.clone()));
         let summary=prefs.summary();
         assert!(summary.contains("Actual GPU activity not measured"));
+        let local=prefs.local_preview_summary();
+        assert!(local.contains("Background website monitoring: not started"));
+        assert!(local.contains("Actual GPU activity not measured"));
         if cfg!(target_os = "windows") {
             assert!(summary.contains("Hardware acceleration: Automatic (default; uses GPU where supported)"));
         } else {

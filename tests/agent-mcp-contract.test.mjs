@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const read=p=>readFileSync(new URL('../'+p,import.meta.url),'utf8');
+test('assigned mode requires native scope confirmation then separately approved peer',()=>{
+ const pair=read('src-tauri/src/local_agent_pair.rs');
+ const grant=read('src-tauri/src/local_agent_grant.rs');
+ assert.match(pair,/prepared:Option<PreparedAgentGrant>/);
+ assert.match(pair,/start_confirmed\(grant/);
+ assert.match(pair,/accept_approved_agent\(/);
+ assert.match(pair,/!approved\|\|!peer_ready/);
+ assert.match(pair,/if !state.starting\|\|state.prepared.is_some/);
+ assert.match(grant,/deny_unknown_fields/);
+ assert.match(grant,/self.identity.matches\(principal\)/);
+ assert.match(grant,/status.get\("revision"\)/);
+ assert.match(grant,/status.get\("runInstance"\)/);
+ assert.match(grant,/stage.get\("agent"\)/);
+ assert.match(grant,/stage.get\("attempt"\)/);
+});
+test('both modes are mutually exclusive and native cancel invalidates both',()=>{
+ const pair=read('src-tauri/src/local_agent_pair.rs');
+ const readonly=read('src-tauri/src/local_mcp_pair.rs');
+ const bridge=read('src-tauri/src/local_workspace_bridge.rs');
+ assert.match(pair,/mcp_mode.lock\(/);assert.match(pair,/bridge.mcp.busy\(\)/);
+ assert.match(readonly,/mcp_mode.lock\(/);assert.match(readonly,/bridge.agent_mcp.busy\(\)/);
+ assert.match(pair,/worker_live=false/);assert.match(readonly,/worker_live=false/);
+ assert.match(bridge,/fn cancel_mcp\(&self\)\{self.mcp.cancel\(\);self.agent_mcp.cancel\(\);\}/);
+ assert.match(read('src-tauri/src/local_workspace_window.rs'),/bridge.cancel_mcp\(\)/);
+ assert.ok((bridge.match(/bridge.cancel_mcp\(\)/g)||[]).length>=5);
+});
+test('scoped MCP calls use fixed worker only and verify same native principal before and after',()=>{
+ const bridge=read('src-tauri/src/local_workspace_bridge.rs');
+ const worker=read('src-tauri/src/local_agent_worker.rs');
+ const op=bridge.slice(bridge.indexOf('pub(crate) fn agent_mcp_request'));
+ assert.match(op,/self.inner.lock\(/);
+ assert.equal((op.match(/auth.verify_principal\(\)/g)||[]).length,2);
+ assert.equal((op.match(/grant.matches_principal/g)||[]).length,2);
+ assert.match(op,/local_agent_worker::call\(/);
+ assert.match(worker,/local_runtime_process::call_agent\(/);
+ assert.doesNotMatch(worker,/Command::new|TcpStream|shell/);
+ assert.match(bridge,/cfg!\(target_os="linux"\) && full && local_runtime_process::agent_runtime_available/);
+});

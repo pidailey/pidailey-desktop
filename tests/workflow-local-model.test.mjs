@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {
  CATALOG,GRAPHS,DEFINITION_SHA256,graphFor,isYouTubeReference,buildCreateRequest,
- buildDeleteRequest,normalizeState,normalizeServerRuns,normalizeMcpState,buildMcpDecision,pendingPairing,createTransport
+ buildDeleteRequest,normalizeState,normalizeServerRuns,normalizeMcpState,buildMcpDecision,pendingPairing,createTransport,buildReviewTarget,normalizeReviewDetails,buildReviewDecision,reviewReceiptMatches,buildAgentTarget,normalizeAgentPair,buildAgentPairDecision
 } from '../frontend/workflow-local-model.mjs';
 const agentMap=graph=>Object.fromEntries(GRAPHS[graph].map(s=>[s.id,s.suggestedAgent]));
 const original={format:'video',runType:'original',runId:'local-new',topic:'Original local topic',referenceUrl:'',agents:agentMap('video-v8-topic')};
@@ -60,7 +60,7 @@ test('pairing code is display-only, bounded, and cleared on successful login',()
  for(const x of [{pairingCode:'<img>',expiresIn:60},{pairingCode:'abcd',expiresIn:601},{pairingCode:'abcd',expiresIn:-1},{pairingCode:'abcd',expiresIn:'60'}])assert.equal(pendingPairing(x),null);
  assert.equal(normalizeState({...signed,authPending:true,pairingCode:'ABCD-1234',expiresIn:300}).pairing,null);
 });
-test('only the eleven fixed scoped native operations are called; no request body on auth/state',async()=>{
+test('only the explicitly fixed scoped native operations are called; no request body on auth/state',async()=>{
  const calls=[];const transport=createTransport({invoke:(...args)=>{calls.push(args);return 'ok';}});
  assert.equal(await transport.call('local_workspace_state'), 'ok');
  await transport.call('native_login',{ignored:'secret'});await transport.call('local_create_run',{runId:'local-foo'});await transport.call('native_cli',{ignored:'secret'});await transport.call('native_server_runs',{ignored:'secret'});await transport.call('native_mcp_start',{ignored:'secret'});await transport.call('native_mcp_decide',{attemptId:'a1',approve:false});await transport.call('native_mcp_status');await transport.call('native_mcp_cancel');
@@ -141,4 +141,80 @@ test('MCP approval requires verified peer and exact native phase; no automatic d
  const active=normalizeMcpState({phase:'active',attemptId:'a1',expiresIn:900,peer:mcpPeer,socketPath:mcpWaiting.socketPath});
  assert.equal(active.command,null);assert.equal(active.peer.pid,321);assert.equal(buildMcpDecision(active,true),null);
  assert.equal(normalizeMcpState({phase:'ended',attemptId:null}).phase,'ended');
+});
+test('saved session flags are exact booleans and pending sign-in or unverified identity never enables vault actions',()=>{
+ const out=normalizeState({authenticated:false,savedSessionAvailable:true,sessionRemembered:true,sessionVaultAvailable:true});
+ assert.equal(out.savedSessionAvailable,true);assert.equal(out.sessionRemembered,false);assert.equal(out.sessionVaultAvailable,false);
+ assert.equal(normalizeState({authenticated:false,savedSessionAvailable:'true'}).savedSessionAvailable,false);
+ assert.equal(normalizeState({authenticated:false,authPending:true,savedSessionAvailable:true}).savedSessionAvailable,false);
+ assert.equal(normalizeState({...signed,sessionRemembered:true,sessionVaultAvailable:false}).sessionRemembered,false);
+ const pending=normalizeState({...signed,workspaceAccess:false,account:{displayName:'Waiting',role:'No access',status:'pending'},sessionRemembered:true,sessionVaultAvailable:true,savedSessionAvailable:true});
+ assert.equal(pending.savedSessionAvailable,false);assert.equal(pending.sessionRemembered,true);assert.equal(pending.sessionVaultAvailable,true);assert.equal(pending.workspaceAccess,false);
+ for(const bad of [null,{...signed,sessionGeneration:null,sessionVaultAvailable:true,sessionRemembered:true}])assert.equal(normalizeState(bad).sessionVaultAvailable,false);
+});
+test('session persistence commands accept no renderer credentials or account selection',async()=>{
+ const calls=[];const transport=createTransport({invoke:(...args)=>{calls.push(args);return {};}});
+ for(const op of ['resume','remember','forget'])await transport.call('native_session_'+op,{token:'never-forward',account:'untrusted'});
+ assert.deepEqual(calls,[['native_session_resume',{}],['native_session_remember',{}],['native_session_forget',{}]]);
+ await assert.rejects(()=>transport.call('native_session_export'));
+});
+const reviewAction={stageId:'02-storyboard',expectedAttempt:1,kind:'review'};
+const reviewRun={...run,canReview:true,reviewActions:[reviewAction]};
+const reviewTarget={runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:run.revision,stageId:reviewAction.stageId,expectedAttempt:reviewAction.expectedAttempt};
+const details={scope:'local_only',mode:'local',runId:run.runId,graph:run.graph,runInstance:run.runInstance,revision:run.revision,stageId:reviewAction.stageId,attempt:1,
+ state:'awaiting_review',agent:'chatgpt',kind:'review',reviewSha:'a'.repeat(64),requiredGate:'topic',requiredReviewGates:['storyline'],gateApproved:true,manifestIntegrity:'verified',
+ artifacts:[{source:'submitted',stageId:reviewAction.stageId,attempt:1,role:'storyboard',artifactName:'storyboard.md',sha256:'b'.repeat(64),sizeBytes:12}],canApprove:true,canReject:true,
+ approvalScope:'local_operator_metadata_only',canonicalOwnerAuthorized:false,cloudCompleted:false,publicationAuthorized:false};
+test('review targets require actual full access and explicit native owner action, not mere pending stage',()=>{
+ const full=normalizeState({...signed,runs:[reviewRun]});
+ assert.deepEqual(buildReviewTarget(full.runs[0],reviewAction),reviewTarget);
+ assert.deepEqual(normalizeState({...signed,runs:[{...reviewRun,canReview:'true'}]}).runs[0].reviewActions,[]);
+ assert.deepEqual(normalizeState({...signed,account:{...signed.account,role:'Read only'},runs:[reviewRun]}).runs[0].reviewActions,[]);
+ for(const a of [{...reviewAction,stageId:'unknown'},{...reviewAction,expectedAttempt:9},{...reviewAction,kind:'fake'}])assert.deepEqual(normalizeState({...signed,runs:[{...reviewRun,reviewActions:[a]}]}).runs[0].reviewActions,[]);
+});
+test('review metadata is exact target-bound and local-only; bad manifest/revision denies approval',()=>{
+ const view=normalizeReviewDetails(details,reviewTarget,'review');assert.equal(view.canApprove,true);assert.equal(view.artifacts[0].name,'storyboard.md');
+ for(const invalid of [{...details,revision:2},{...details,attempt:2},{...details,runInstance:'wrong'},{...details,publicationAuthorized:true},{...details,approvalScope:'cloud'},{...details,artifacts:[{...details.artifacts[0],artifactName:'../escape'}]}])assert.equal(normalizeReviewDetails(invalid,reviewTarget,'review'),null);
+ const invalid=normalizeReviewDetails({...details,manifestIntegrity:'invalid'},reviewTarget,'review');assert.equal(invalid.canApprove,false);assert.equal(invalid.canReject,true);
+ assert.equal(normalizeReviewDetails({...details,gateApproved:false},reviewTarget,'review').canApprove,false);
+});
+test('exact explicit human approval gates and rejection receipts are bound to revision and scope',()=>{
+ const view=normalizeReviewDetails(details,reviewTarget,'review');
+ assert.equal(buildReviewDecision(view,'approve',false,['storyline']),null);
+ assert.equal(buildReviewDecision(view,'approve',true,[]),null);
+ assert.equal(buildReviewDecision(view,'approve',true,['storyline','storyline']),null);
+ const op=buildReviewDecision(view,'approve',true,['storyline']);assert.deepEqual(op,{command:'local_review_stage',request:{...reviewTarget,reviewSha:details.reviewSha,confirmed:true,decision:'approve',confirmedGates:['storyline']}});
+ assert.equal(buildReviewDecision(view,'reject',true,['storyline']),null);
+ assert.deepEqual(buildReviewDecision(view,'reject',true,[]).request.confirmedGates,[]);
+ const receipt={...details,revision:2,state:'approved_local'};assert.equal(reviewReceiptMatches(receipt,op),true);assert.equal(reviewReceiptMatches({...receipt,cloudCompleted:true},op),false);assert.equal(reviewReceiptMatches({...receipt,reviewSha:'b'.repeat(64)},op),false);
+ const pre=normalizeReviewDetails({...details,kind:'preclaim',state:'assigned',requiredGate:'topic',requiredReviewGates:[],gateApproved:false,artifacts:[],canReject:false},reviewTarget,'preclaim');
+ assert.equal(buildReviewDecision(pre,'reject',true),null);
+ assert.deepEqual(buildReviewDecision(pre,'approve',true),{command:'local_approve_gate',request:{...reviewTarget,reviewSha:details.reviewSha,confirmed:true,gate:'topic'}});
+});
+const agentAction={stageId:'01-research',agentId:'gemini',attempt:1};
+const agentRun={...run,agentActions:[agentAction]};
+const agentTarget={runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:run.revision,...agentAction};
+const prepared={confirmationId:'c'.repeat(32),expiresIn:60,runId:run.runId,graph:run.graph,runInstance:run.runInstance,revision:run.revision,...agentAction,scope:'assigned_local_agent',
+ canReadTask:true,canClaim:true,canUpdateProgress:true,canSubmitManifest:true,canApprove:false,canPublish:false};
+const pairScope={mode:'assigned_agent',runId:run.runId,graph:run.graph,runInstance:run.runInstance,revision:run.revision,...agentAction,expiresAt:2000000000};
+const agentWaiting={phase:'waiting',attemptId:'d'.repeat(32),scope:pairScope,socketPath:'/run/user/1000/pidailey/agent.sock',expiresIn:90,peer:null,decisionPending:false};
+test('agent pairing is exact native Full-access projection, assigned actor cannot be selected or invented',()=>{
+ const full=normalizeState({...signed,agentMcpAvailable:true,runs:[agentRun]});
+ assert.equal(full.agentMcpAvailable,true);assert.deepEqual(buildAgentTarget(full.runs[0],agentAction),agentTarget);
+ assert.equal(buildAgentTarget(full.runs[0],{...agentAction,agentId:'claude'}),null);
+ assert.equal(normalizeState({...signed,agentMcpAvailable:'true',runs:[agentRun]}).agentMcpAvailable,false);
+ const read=normalizeState({...signed,account:{...signed.account,role:'Read only'},agentMcpAvailable:true,runs:[agentRun]});
+ assert.equal(read.agentMcpAvailable,false);assert.deepEqual(read.runs[0].agentActions,[]);
+});
+test('assigned agent scope confirmation and peer approval are independent exact phases',()=>{
+ const p=normalizeAgentPair(prepared,agentTarget);assert.equal(p.phase,'confirmScope');
+ assert.deepEqual(buildAgentPairDecision(p,true),{command:'native_agent_mcp_confirm',request:{confirmationId:prepared.confirmationId,approve:true}});
+ assert.equal(normalizeAgentPair({...prepared,canApprove:true},agentTarget),null);assert.equal(normalizeAgentPair({...prepared,agentId:'claude'},agentTarget),null);
+ const w=normalizeAgentPair(agentWaiting,agentTarget);assert.equal(w.command,'pidailey-local-agent-mcp --socket /run/user/1000/pidailey/agent.sock');assert.equal(buildAgentPairDecision(w,true),null);
+ const peer=normalizeAgentPair({...agentWaiting,phase:'approvePeer',expiresIn:30,peer:{pid:123,executable:'/usr/bin/agent',parentPid:321,parentExecutable:'/usr/bin/client'}},agentTarget);
+ assert.equal(peer.command,null);assert.deepEqual(buildAgentPairDecision(peer,true),{command:'native_agent_mcp_decide',request:{attemptId:agentWaiting.attemptId,approve:true}});
+ assert.equal(buildAgentPairDecision({...peer,decisionPending:true},true),null);
+ assert.equal(normalizeAgentPair({...agentWaiting,scope:{...pairScope,revision:2}},agentTarget),null);
+ assert.equal(normalizeAgentPair({...agentWaiting,socketPath:'/tmp/../agent.sock'},agentTarget),null);
+ assert.equal(normalizeAgentPair({...agentWaiting,phase:'active',expiresIn:900},agentTarget).command,null);
 });

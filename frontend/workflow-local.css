@@ -108,3 +108,31 @@ fieldset.assignments{margin:0;border:1px solid var(--line);border-radius:8px;pad
 .mcp-peer dl{margin:11px 0;display:grid;grid-template-columns:110px minmax(0,1fr);gap:7px 9px;font-size:12px}
 .mcp-peer dt{color:var(--muted)}.mcp-peer dd{margin:0;overflow-wrap:anywhere;font-family:ui-monospace,monospace}
 .mcp-actions{flex-wrap:wrap}
+
+.auth-actions{flex-wrap:wrap}
+.session-controls{display:grid;gap:5px;justify-items:start}
+.session-controls p{margin:0;line-height:1.45}
+.auth .session-controls{justify-items:center;margin-top:14px}
+#auth-vault-status,#workspace-vault-status{margin:0;overflow-wrap:anywhere}
+#auth-vault-status:empty,#workspace-vault-status:empty{display:none}
+@media(max-width:720px){.sidebar-footer{flex-wrap:wrap}.sidebar-footer .session-controls{flex-basis:100%}}
+
+.review-actions{grid-column:1/-1;display:grid;gap:7px;border-top:1px solid var(--line);padding-top:12px}
+.review-action{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.review-action button{min-height:34px;padding:6px 12px;white-space:nowrap}
+#review-dialog{width:min(690px,calc(100% - 28px))}
+.review-scroll h3{font-size:14px;font-weight:600;margin:12px 0 7px}
+.review-meta{display:grid;grid-template-columns:110px minmax(0,1fr);gap:5px 10px;margin:0 0 14px;font-size:12px}
+.review-meta dt{color:var(--muted)}.review-meta dd{margin:0;overflow-wrap:anywhere}
+.review-artifacts{display:grid;gap:6px;margin-bottom:10px;max-height:240px;overflow:auto}
+.review-artifact{background:#111;border:1px solid var(--line);padding:10px;border-radius:7px;min-width:0}
+.review-artifact code{display:block;color:var(--muted);font-size:11px;overflow-wrap:anywhere;margin-top:5px}
+.review-artifact strong{font-weight:550;overflow-wrap:anywhere}
+.review-check{display:flex!important;align-items:flex-start;gap:8px;line-height:1.45;margin:12px 0!important}
+.review-check input{width:16px;height:16px;min-height:0;accent-color:var(--yellow);flex:none;margin:2px 0 0}
+#review-gates{display:grid;gap:6px}
+#review-gate-field{padding:12px 0;border-top:1px solid var(--line);margin-top:12px}
+
+#agent-pair-dialog{width:min(620px,calc(100% - 28px))}
+#agent-pair-command-panel{display:grid;gap:7px;min-width:0}
+#agent-pair-command-panel label{font-size:13px;font-weight:550}

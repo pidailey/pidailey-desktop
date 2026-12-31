@@ -150,7 +150,9 @@ test('the sole local panel renderer and action navigation have a closed trust bo
   const renderer = panel.slice(panel.indexOf('pub fn update('), panel.indexOf('pub fn is_open('));
   assert.match(panel, /(?:pub\s+)?const LABEL:\s*&str\s*=\s*"desktop-settings"/);
   assert.match(panel, /const PAGE:\s*&str\s*=\s*"\/desktop-settings\.html"/);
-  assert.match(panel, /WebviewUrl::App\(\s*"desktop-settings\.html"\.into\(\)\s*\)/);
+  assert.match(panel, /WebviewUrl::App\(profile\.page\(\)\.trim_start_matches\('\/'\)\.into\(\)\)/);
+  assert.match(panel,/Self::Ordinary=>PAGE,Self::LocalPreview=>LOCAL_PAGE/);
+  assert.match(panel,/LOCAL_PAGE:&str="\/local-preview-settings\.html"/);
   assert.match(panel, /url\.query\(\)\.is_none\(\)/);
   assert.match(panel, /url\.fragment\(\)\.is_none\(\)/);
   assert.match(panel, /url\.username\(\)\.is_empty\(\)/);
@@ -170,12 +172,12 @@ test('the sole local panel renderer and action navigation have a closed trust bo
   const navigation = panel.slice(panel.indexOf('.on_navigation('), panel.indexOf('.on_new_window('));
   assert.match(navigation, /tauri::async_runtime::spawn\(async move\s*\{/);
   assert.match(navigation, /run_on_main_thread\(move\s*\|\|\s*\{/);
-  assert.match(navigation, /!state\.current\(instance\)\s*\|\|\s*!is_open\(&dispatch\)/);
+  assert.match(navigation, /!state\.current\(instance\)\s*\|\|\s*!is_open_for\(&dispatch,profile\)/);
   assert.match(navigation, /action\(what\)/);
   assert.equal((panel.match(/\.eval\s*\(/g) ?? []).length, 1);
-  assert.match(renderer, /get_webview_window\(LABEL\)/);
-  assert.match(renderer, /window\.label\(\)\s*!=\s*LABEL/);
-  assert.match(renderer, /panel_url\(&u\)/);
+  assert.match(renderer, /get_webview_window\(profile\.label\(\)\)/);
+  assert.match(renderer, /window\.label\(\)\s*!=\s*profile\.label\(\)/);
+  assert.match(renderer, /profile\.page_url\(&u\)/);
   assert.match(renderer, /serde_json::to_string\(/);
   assert.match(renderer, /\.textContent\s*=/);
   assert.doesNotMatch(renderer, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|new Function|fetch\s*\(/);
@@ -252,7 +254,7 @@ test('superseded local panel actions cannot reverse a newer native choice', () =
   const main = read('src-tauri/src/main.rs');
   assert.match(panel, /intent: Arc<AtomicU64>/);
   assert.match(panel, /nav_state\.intent\.fetch_add\(1, Ordering::AcqRel\)/);
-  assert.match(panel, /!state\.current\(instance\) \|\| !is_open\(&dispatch\)/);
+  assert.match(panel, /!state\.current\(instance\) \|\| !is_open_for\(&dispatch,profile\)/);
   assert.match(panel, /if !state\.latest\(intent\) \{ return \}/);
   assert.match(main, /desktop_panel::invalidate_pending\(handle\)/);
 });

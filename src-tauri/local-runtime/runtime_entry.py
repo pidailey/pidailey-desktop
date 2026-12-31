@@ -81,6 +81,11 @@ def _run(value):
         result["referenceUrl"] = value["reference_url"]
     if "stages" in value:
         result["stages"] = value["stages"]
+    if "review_actions" in value:
+        result["canReview"] = value["can_review"]
+        result["reviewActions"] = value["review_actions"]
+    result["agentActions"] = [{"stageId": item["stage_id"], "agentId": item["agent_id"], "attempt": item["attempt"]}
+                              for item in value.get("agent_actions", [])]
     return result
 
 def dispatch(value):
@@ -116,8 +121,26 @@ def dispatch(value):
             if _principal(provider,human=True)!=initial:
                 raise StoreError("verified local session changed")
             return {"scope":"local_only","mode":"local","initialized":False,"runs":[]}
-    # Open only existing account workspace; no auto setup, no migration/fallback.
-    e = LocalWorkspace(value["workspace"], provider)
+    # Explicit human review is a separate narrow operation, not an agent grant.
+    if operation in ("review_details", "approve_gate", "review_stage"):
+        from pidailey_mcp.human_review import HumanReview, IDENTITY_KEYS
+        review=HumanReview(value["workspace"],provider)
+        if operation=="review_details":
+            exact(args,IDENTITY_KEYS)
+            return review.review_details(**args)
+        if operation=="approve_gate":
+            exact(args,IDENTITY_KEYS+("gate","review_sha","confirmed"))
+            return review.approve_reviewed_gate(**args)
+        exact(args,IDENTITY_KEYS+("decision","confirmed_gates","review_sha","confirmed"))
+        return review.review_stage(**args)
+    # List/status add only bounded review-action hints from real account rows.
+    # No expensive review hashing on these passive reads.
+    if operation in ("list_runs","status"):
+        from pidailey_mcp.human_review import HumanReview
+        e=HumanReview(value["workspace"],provider)
+    else:
+        # Open only existing account workspace; no auto setup, no migration/fallback.
+        e = LocalWorkspace(value["workspace"], provider)
     if operation == "list_definitions":
         exact(args, ())
         return e.list_definitions()

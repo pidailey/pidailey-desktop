@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Pidailey Settings</title>
+<link rel="stylesheet" href="desktop-settings.css">
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <header class="brand"><img src="brand-mark.png" alt="" width="32" height="32"><h1>Pidailey <span>Desktop</span></h1></header>
+    <nav aria-label="Settings sections">
+      <div class="nav-label">Desktop</div>
+      <a id="nav-settings" href="/desktop-panel-action/settings" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="10" cy="18" r="2"/></svg><span>Settings</span>
+      </a>
+      <a id="nav-notifications" href="/desktop-panel-action/notifications">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8a6 6 0 0 0-12 0c0 7-2 7-2 9h16c0-2-2-2-2-9M10 20a2 2 0 0 0 4 0"/></svg><span>Notifications</span>
+      </a>
+      <a id="nav-about" href="/desktop-panel-action/about">
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span>About</span>
+      </a>
+    </nav>
+    <footer>Created by Subhajit Maji</footer>
+  </aside>
+  <main>
+    <section id="section-settings" aria-labelledby="title-settings">
+      <div class="section-header"><h2 id="title-settings">Settings</h2><p class="hint">Bundled desktop preview</p></div>
+      <div class="state-panel"><h3>Current state</h3><pre id="settings-summary" role="status" aria-live="polite">Loading local settings…</pre></div>
+      <h3 class="group-title">Preferences</h3>
+      <div class="group">
+        <div class="option-row"><div class="option-copy"><h4>Appearance</h4><p>Settings panel only.</p></div><div class="action-set"><a class="action" href="/desktop-panel-action/appearance-oled">OLED</a><a class="action" href="/desktop-panel-action/appearance-contrast">High contrast</a></div></div>
+        <div class="option-row"><div class="option-copy"><h4>Hardware acceleration</h4><p>Platform default. Uses supported GPU acceleration automatically; actual GPU activity is not measured.</p></div></div>
+        <div class="option-row"><div class="option-copy"><h4>Startup</h4><p>Ordinary desktop startup registration is read-only here. This preview does not register an automatic network-enabled launch.</p></div></div>
+        <div class="option-row"><div class="option-copy"><h4>Background activity</h4><p>No remote workspace monitor or notification polling in this profile.</p></div></div>
+      </div>
+    </section>
+    <section id="section-notifications" hidden aria-labelledby="title-notifications">
+      <div class="section-header"><h2 id="title-notifications">Notifications</h2><p class="hint">Unavailable in this profile.</p></div>
+      <div class="state-panel state-panel--local-status"><h3>Notification status</h3><pre id="notifications-summary" role="status" aria-live="polite">Loading local state…</pre></div>
+    </section>
+    <section id="section-about" hidden aria-labelledby="title-about">
+      <div class="section-header"><h2 id="title-about">About</h2><p class="hint">Pidailey Desktop by Subhajit Maji</p></div>
+      <div class="state-panel"><h3>Application and update trust</h3><pre id="about-summary" role="status" aria-live="polite">Loading local state…</pre></div>
+    </section>
+  </main>
+</div>
+</body>
+</html>

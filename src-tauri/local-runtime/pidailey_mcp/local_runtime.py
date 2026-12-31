@@ -16,12 +16,13 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import time
 from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 
 from . import workflow_engine as base
-from .artifacts import ArtifactError
+from .artifacts import ArtifactError, verify_artifact, valid_artifact_name
 from .store import IDENT, RUN, SCOPE, StoreError, _no_link, _root, _text, _valid
 
 ACCOUNT = re.compile(r"[A-Za-z0-9_-]{22}\Z")
@@ -366,6 +367,35 @@ class LocalWorkspace(base.Engine):
         if result.rowcount != 1:
             raise StoreError("local workflow revision conflict")
 
+    def _folder(self, rid, sid, attempt):
+        folder = super()._folder(rid, sid, attempt)
+        if os.name == "nt":
+            from .windows_local import guard_path
+            # No arbitrary path from agent. All components are derived from
+            # the currently verified account/run/stage/attempt records.
+            for item in (folder.parent.parent, folder.parent, folder):
+                with guard_path(item,directory=True,private=True,protected=True) as guard:
+                    guard.recheck()
+        return folder
+
+    def _verify_local_artifact(self, rid, sid, attempt, name):
+        if os.name == "nt":
+            from .windows_local_artifacts import verify_scoped_artifact
+            return verify_scoped_artifact(self._root, rid, sid, attempt, name)
+        return verify_artifact(self._folder(rid,sid,attempt),name)
+
+    def _verify_rows(self, rid, sid, attempt, rows):
+        if os.name != "nt":
+            return super()._verify_rows(rid,sid,attempt,rows)
+        if not rows:
+            raise StoreError("local stage evidence missing")
+        for r in rows:
+            if r["run_id"]!=rid or r["stage_id"]!=sid or r["attempt"]!=attempt:
+                raise StoreError("local stage evidence identity changed")
+            observed=self._verify_local_artifact(rid,sid,attempt,r["name"])
+            if observed!={"artifact_name":r["name"],"sha256":r["sha"],"size_bytes":r["size"]}:
+                raise StoreError("local stage evidence changed")
+
     def _stages(self, c, run):
         rows = c.execute("SELECT id,agent,state,attempt,progress FROM stages WHERE run_id=? ORDER BY id", (run["id"],)).fetchall()
         expected = {s["id"] for s in self._g[run["graph"]]}
@@ -392,6 +422,19 @@ class LocalWorkspace(base.Engine):
             result["reference_url"] = run["reference_url"]
         if with_stages:
             result["stages"] = stages
+        # Candidate assignment eligibility, not a paired-agent grant. Only
+        # currently supported Linux external pairing and exact Full human own
+        # run can expose these rows; broker rechecks live status before grant.
+        result["agent_actions"] = []
+        if sys.platform.startswith("linux") and self._principal.access == "full" and self._principal.agent_id is None:
+            allowed = {name.lower() for name in self._w["manual_assignment_policy"]["agents"]}
+            result["agent_actions"] = [
+                {"stage_id": s["id"], "agent_id": s["agent"], "attempt": s["attempt"]}
+                for s in stages
+                if s["state"] in ("assigned","claimed","in_progress")
+                and s["agent"] in allowed and type(s["attempt"]) is int
+                and 1 <= s["attempt"] <= base.LIMIT_ATTEMPTS
+            ]
         return result
 
     def list_definitions(self):
@@ -560,16 +603,12 @@ class LocalWorkspace(base.Engine):
                 "artifacts_retained": True, "cloud_completed": False, "publication_authorized": False}
 
     def approve_gate(self, run_id, stage_id, gate, evidence, *, expected_attempt=None):
-        if os.name == "nt":
-            raise StoreError("Windows local agent lifecycle requires verified artifact runtime")
         self._current(write=True, human=True)
         if not _positive(expected_attempt):
             raise StoreError("exact reviewed local attempt required")
         return super().approve_gate(run_id, stage_id, gate, evidence, expected_attempt=expected_attempt)
 
     def review(self, run_id, stage_id, decision, confirmed_gates=(), *, expected_attempt=None):
-        if os.name == "nt":
-            raise StoreError("Windows local agent lifecycle requires verified artifact runtime")
         self._current(write=True, human=True)
         if not _positive(expected_attempt):
             raise StoreError("exact reviewed local attempt required")
@@ -585,8 +624,6 @@ class LocalWorkspace(base.Engine):
         return super().events(run_id, after)
 
     def agent(self, agent_id=None):
-        if os.name == "nt":
-            raise StoreError("Windows local agent lifecycle requires verified artifact runtime")
         p = self._current(human=False)
         if agent_id is not None and agent_id != p.agent_id:
             raise StoreError("local agent unavailable")
@@ -598,6 +635,9 @@ class _VerifiedAgent(base.ManualAgent):
     # list projection and reuse existing per-stage graph/manifest gates.
     def _projection(self, c, run, step, row):
         result = super()._projection(c, run, step, row)
+        result["graph"] = run["graph"]
+        result["run_instance"] = run["instance"]
+        result["revision"] = run["revision"]
         # Intake is only exposed to the verified first assigned stage. Later
         # stages receive approved dependency manifests, not raw intake links.
         if step["id"] == self._e._g[run["graph"]][0]["id"]:
@@ -607,6 +647,58 @@ class _VerifiedAgent(base.ManualAgent):
             if run["reference_url"] is not None:
                 result["intake"]["reference_url"] = run["reference_url"]
         return result
+
+    def submit(self, run_id, stage_id, role_files, *, expected_attempt=None,
+               expected_graph=None, expected_run_instance=None):
+        # Preserve previous Linux trusted API when no extra exact guard supplied.
+        # Windows new verifier requires immutable graph/instance/exact attempt
+        # reviewed in this same account-bound native channel.
+        if os.name != "nt" and expected_attempt is None and expected_graph is None and expected_run_instance is None:
+            return super().submit(run_id,stage_id,role_files)
+        e=self._e
+        p=e._current(write=True,human=False)
+        if p.agent_id!=self._agent:
+            raise StoreError("local agent unavailable")
+        rid=_valid(run_id,RUN);sid=_valid(stage_id,IDENT)
+        if (type(expected_attempt) is not int or not 1<=expected_attempt<=base.LIMIT_ATTEMPTS
+            or type(expected_graph) is not str or expected_graph not in e._g
+            or not isinstance(expected_run_instance,str) or INSTANCE.fullmatch(expected_run_instance) is None):
+            raise StoreError("exact local artifact attempt required")
+        with e._db(True) as c:
+            run,step,row=e._agent_stage(c,rid,sid,self._agent)
+            if (run["graph"]!=expected_graph or run["instance"]!=expected_run_instance
+                or row["attempt"]!=expected_attempt or row["state"] not in ("claimed","in_progress")):
+                raise StoreError("local stage submission unavailable")
+            e._dependencies(c,rid,run,step)
+            e._check_preclaim_gate(c,rid,run,step,row)
+            if not isinstance(role_files,dict) or set(role_files)!=set(step.get("produces",[])):
+                raise StoreError("all exact artifact roles required")
+            pairs=[("report",step["report"]),*e._draft_requirements(run,step).items()]
+            if step["id"]==e._g[run["graph"]][-1]["id"]:
+                pairs.append(("review_metadata","upload-metadata.json"))
+            for role,names in role_files.items():
+                if not isinstance(names,list) or not 1<=len(names)<=base.LIMIT_FILES or any(not valid_artifact_name(n) for n in names):
+                    raise StoreError("invalid stage artifact list")
+                pairs.extend((role,n) for n in names)
+            if len(pairs)>base.LIMIT_FILES or len({n for _,n in pairs})!=len(pairs):
+                raise StoreError("stage file limit or duplicate artifact")
+            total=0
+            for role,name in pairs:
+                m=e._verify_local_artifact(rid,sid,row["attempt"],name)
+                total+=m["size_bytes"]
+                if total>base.LIMIT_BYTES:
+                    raise StoreError("local stage artifact size limit")
+                c.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?,?)",
+                          (rid,sid,row["attempt"],role,name,m["sha256"],m["size_bytes"]))
+            # Keep same write-lock/CAS tied to immutable account/run and exact attempt.
+            changed=c.execute("""UPDATE stages SET state='awaiting_review' WHERE run_id=? AND id=?
+                                AND attempt=? AND agent=? AND state IN ('claimed','in_progress')""",
+                              (rid,sid,expected_attempt,self._agent))
+            if changed.rowcount!=1:
+                raise StoreError("local stage submission conflict")
+            e._event(c,rid,sid,row["attempt"],"submitted_local")
+        return {"scope":SCOPE,"state":"awaiting_review","cloud_completed":False,
+                "artifact_count":len(pairs),"validation":"manifest_only","canonical_owner_authorized":False}
 
     def list_runs(self):
         e = self._e

@@ -3,6 +3,12 @@
 //! watchdog handles slow/offline startup; manual window actions retire it.
 use std::{sync::{Condvar, Mutex}, time::{Duration, Instant}};
 
+// Exact, native-only cold launch option. No path, URL, env or argv[0]
+// content can select this profile; extra flags never activate it.
+pub fn local_workspace_preview<A:AsRef<std::ffi::OsStr>>(argv:&[A])->bool {
+    argv.len()==2 && argv[1].as_ref()==std::ffi::OsStr::new("--local-workspace-preview")
+}
+
 pub const STARTUP_LIMIT: Duration = Duration::from_secs(12);
 
 #[derive(Debug)]

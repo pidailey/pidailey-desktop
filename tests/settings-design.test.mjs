@@ -158,11 +158,13 @@ test('bundled Google Sans and OFL remain exact; CSS uses no network or imported 
   assert.match(readFileSync(resolve(native,'frontend/fonts/OFL.txt'),'utf8'),/Google Sans Project Authors[\s\S]+SIL OPEN FONT LICENSE Version 1\.1/);
 });
 
-test('native renderer is unchanged, uses text-only summaries and drives visibility, aria-current and contrast',()=>{
-  assert.equal(sha(renderer),'b6ff88b5c2e61928342328e2ab633d35a09123ba254368edb7c90bb8f0127f43');
+test('native renderer reducer is byte-pinned, uses text-only summaries and drives visibility, aria-current and contrast',()=>{
+  assert.match(renderer,/get_webview_window\(profile\.label\(\)\)/);
+  assert.match(renderer,/profile\.page_url\(&u\)/);
   assert.match(renderer,/target\.textContent=data\[key\]\|\|''/);
   assert.doesNotMatch(renderer,/innerHTML|outerHTML|insertAdjacentHTML|fetch\(/);
   const raw=/format!\(r#"([\s\S]*?)"#\)/.exec(renderer)?.[1]; assert(raw);
+  assert.equal(sha(raw),'84dcbffd187a764c75a17da576aed429826dc2473da265310bf081831ae9d851');
   const nodes=new Map();
   const build=()=>all.filter(n=>n.attrs.has('id')).forEach(n=>nodes.set(get(n,'id'),{
     textContent:textOf(n), hidden:n.attrs.has('hidden'), attrs:new Map(n.attrs),

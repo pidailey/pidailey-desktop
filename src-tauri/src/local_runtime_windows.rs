@@ -18,6 +18,9 @@ const REPARSE:u32=0x400;
 const MAX_INPUT:usize=64*1024;
 const MAX_OUTPUT:u64=2*1024*1024;
 const WAIT:Duration=Duration::from_secs(20);
+const REVIEW_WAIT:Duration=Duration::from_secs(35);
+#[derive(Clone,Copy)]
+enum WorkerEntry{Human,AssignedAgent}
 const CREATE_NO_WINDOW:u32=0x08000000;
 
 fn relative(name:&str)->bool{
@@ -106,22 +109,28 @@ fn windows_directory()->Result<PathBuf,&'static str>{
 }
 
 fn invoke(python:&Path,resource:&Path,workspace:&Path,principal:&Value,operation:&str,args:Value)->Result<Value,&'static str>{
-    let input=serde_json::to_vec(&json!({"schema":1,"workspace":workspace,"principal":principal,"operation":operation,"args":args}))
-      .map_err(|_|ERROR)?;
+    let input=json!({"schema":1,"workspace":workspace,"principal":principal,"operation":operation,"args":args});
+    let timeout=if matches!(operation,"review_details"|"approve_gate"|"review_stage"){REVIEW_WAIT}else{WAIT};
+    invoke_fixed(python,resource,WorkerEntry::Human,input,timeout)
+}
+fn invoke_fixed(python:&Path,resource:&Path,entry:WorkerEntry,input:Value,timeout:Duration)->Result<Value,&'static str>{
+    let input=serde_json::to_vec(&input).map_err(|_|ERROR)?;
     if input.len()>MAX_INPUT{return Err(ERROR);}
     let win=windows_directory()?;
-    let mut child=Command::new(python).arg("-I").arg("-B").arg(resource.join("runtime_entry.py"))
+    let script=match entry{WorkerEntry::Human=>"runtime_entry.py",WorkerEntry::AssignedAgent=>"agent_runtime_entry.py"};
+    let mut child=Command::new(python).arg("-I").arg("-B").arg(resource.join(script))
       .current_dir(python.parent().ok_or(ERROR)?).env_clear().env("SystemRoot",&win).env("WINDIR",&win)
       .creation_flags(CREATE_NO_WINDOW)
       .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|ERROR)?;
-    let mut stdin=child.stdin.take().ok_or(ERROR)?;
-    let stdout=child.stdout.take().ok_or(ERROR)?;
+    let (Some(mut stdin),Some(stdout))=(child.stdin.take(),child.stdout.take()) else {
+        let _=child.kill();let _=child.wait();return Err(ERROR);
+    };
     let writer=thread::spawn(move||stdin.write_all(&input));
     let reader=thread::spawn(move||{let mut bytes=Vec::new();stdout.take(MAX_OUTPUT+1).read_to_end(&mut bytes).map(|_|bytes)});
     let start=Instant::now();
     let status=loop{match child.try_wait(){
         Ok(Some(code))=>break Some(code),
-        Ok(None) if start.elapsed()<WAIT=>thread::sleep(Duration::from_millis(20)),
+        Ok(None) if start.elapsed()<timeout=>thread::sleep(Duration::from_millis(20)),
         _=>{let _=child.kill();let _=child.wait();break None;}
     }};
     let wrote=writer.join().ok().and_then(Result::ok).is_some();
@@ -132,7 +141,7 @@ fn invoke(python:&Path,resource:&Path,workspace:&Path,principal:&Value,operation
     envelope.get("result").cloned().ok_or(ERROR)
 }
 pub fn call(app:&AppHandle,principal:&Value,operation:&str,args:Value)->Result<Value,&'static str>{
-    if !matches!(operation,"initialize"|"list_definitions"|"list_runs"|"status"|"create"|"delete"){return Err(ERROR);}
+    if !matches!(operation,"initialize"|"list_definitions"|"list_runs"|"status"|"create"|"delete"|"review_details"|"approve_gate"|"review_stage"){return Err(ERROR);}
     let python=verified_python(app)?;
     let entry=app.path().resolve("local-runtime/runtime_entry.py",BaseDirectory::Resource).map_err(|_|ERROR)?;
     let resource=entry.parent().ok_or(ERROR)?;
@@ -150,4 +159,19 @@ pub fn call(app:&AppHandle,principal:&Value,operation:&str,args:Value)->Result<V
         }
     }
     invoke(&python,resource,&workspace,principal,operation,args)
+}
+
+// Native peer broker only. No renderer actor/path/authority inputs or generic
+// script selection. Existing workspace validation is independently required by
+// the worker; an agent call never probes or initializes a missing workspace.
+pub(crate) fn call_agent(app:&AppHandle,principal:&Value,grant:&Value,expected_revision:u64,
+                         operation:&str,args:Value)->Result<Value,&'static str>{
+    let python=verified_python(app)?;
+    let entry=app.path().resolve("local-runtime/agent_runtime_entry.py",BaseDirectory::Resource).map_err(|_|ERROR)?;
+    let resource=entry.parent().ok_or(ERROR)?;
+    verify_dir(resource,RUNTIME_PIN,None,RUNTIME_PIN.lines().count())?;
+    let workspace=workspace(app,principal)?;
+    let input=crate::local_runtime_process::agent_envelope(&workspace,principal,grant,expected_revision,operation,args)?;
+    let result=invoke_fixed(&python,resource,WorkerEntry::AssignedAgent,input,REVIEW_WAIT)?;
+    crate::local_runtime_process::validate_agent_reply(result,grant,expected_revision,operation)
 }

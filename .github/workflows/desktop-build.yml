@@ -87,11 +87,74 @@ jobs:
       - name: Validate desktop package and configuration
         run: npm test
 
+      - name: Verify exact bundled runtime source closure on native checkout
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; else py=python3; fi
+          "$py" -I -B - <<'PY'
+          import hashlib, re, stat, subprocess
+          from pathlib import Path, PurePosixPath
+          root = Path("src-tauri/local-runtime")
+          manifest = root / "RUNTIME-SHA256SUMS"
+          for path, expected_kind in ((root, stat.S_ISDIR), (manifest, stat.S_ISREG)):
+              info = path.lstat()
+              assert expected_kind(info.st_mode) and not path.is_symlink() and not getattr(info, "st_file_attributes", 0) & 0x400
+              if path == manifest:
+                  assert info.st_size <= 1024 * 1024
+          raw = manifest.read_bytes()
+          assert raw.endswith(b"\n") and b"\r" not in raw, "Runtime manifest must preserve LF"
+          entries = {}
+          for line in raw.decode("ascii").splitlines():
+              m = re.fullmatch(r"([a-f0-9]{64})  ([A-Za-z0-9_./-]+)", line)
+              assert m, "Malformed bundled runtime manifest line"
+              digest, name = m.groups()
+              p = PurePosixPath(name)
+              assert not p.is_absolute() and all(x not in ("", ".", "..") for x in p.parts)
+              assert name == p.as_posix() and name not in entries, "Duplicate/noncanonical runtime path"
+              entries[name] = digest
+          assert list(entries) == sorted(entries), "Manifest must be canonical sorted path order"
+          required = {"runtime_entry.py", "agent_runtime_entry.py", "pidailey_mcp/agent_scope.py", "pidailey_mcp/human_review.py"}
+          assert required <= set(entries), "Missing required scoped-agent or human review runtime"
+          expected = set(entries) | {"RUNTIME-SHA256SUMS"}
+          found = set()
+          expected_dirs = {p.as_posix() for n in expected for p in PurePosixPath(n).parents if p != PurePosixPath(".")}
+          for file in root.rglob("*"):
+              info = file.lstat()
+              name = file.relative_to(root).as_posix()
+              assert not file.is_symlink() and not getattr(info, "st_file_attributes", 0) & 0x400, "Runtime symlink/reparse point"
+              if stat.S_ISDIR(info.st_mode):
+                  assert name in expected_dirs, "Unexpected bundled runtime directory"
+                  continue
+              assert stat.S_ISREG(info.st_mode) and info.st_size <= 1024*1024, "Invalid runtime member"
+              found.add(name)
+              if name != "RUNTIME-SHA256SUMS":
+                  assert name in entries and hashlib.sha256(file.read_bytes()).hexdigest() == entries[name], f"Runtime hash mismatch: {name}"
+          assert found == expected, "Runtime manifest is not exact resource closure"
+          paths = [(root / n).as_posix() for n in sorted(expected)]
+          attr = subprocess.check_output(["git", "check-attr", "-z", "text", "--", *paths]).split(b"\0")
+          assert attr[-1] == b"" and len(attr) == len(paths)*3+1
+          for i, name in enumerate(paths):
+              assert attr[i*3:i*3+3] == [name.encode(), b"text", b"unset"], "Runtime byte preservation must use -text"
+          tests = Path("tests/local-runtime-v3")
+          required_tests = ("test_local_runtime.py", "test_agent_scope.py", "test_human_review.py", "test_windows_native_runtime.py", "test_windows_agent_scope_worker.py", "test_windows_human_review.py")
+          assert all((tests / n).is_file() for n in required_tests), "Missing mandatory native-parent or human-review fixture"
+          print(f"Verified {len(entries)} pinned runtime files and mandatory fixture presence")
+          PY
+
       - name: Verify packaged local workspace lifecycle
         if: runner.os == 'Linux'
         shell: bash
         run: |
           PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src-tauri/local-runtime" python3 -m unittest discover -s tests/local-runtime-v3 -v
+
+      - name: Verify local MCP package protocol fixtures (no network or install)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          test -f local-mcp/tests/test_runtime.py
+          test -f local-mcp/tests/test_actual_workspace.py
+          test -f local-mcp/tests/test_agent_mode.py
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src-tauri/local-runtime:$PWD/local-mcp/src" python3 -B -m unittest discover -s local-mcp/tests -v
 
       - name: Stage verified Windows CPython runtime
         if: runner.os == 'Windows'

@@ -249,11 +249,11 @@ export function pendingPairing(raw) {
  return code&&expiresIn?{code,expiresIn}:null;
 }
 export function unavailableState(){
- return {connected:false,authenticated:false,workspaceAccess:false,authPending:false,pairing:null,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,localReason:'The native workspace connection is unavailable. Reopen Pidailey or refresh.',serverStatus:'unknown',serverRuns:null,runs:[]};
+ return {connected:false,authenticated:false,workspaceAccess:false,authPending:false,pairing:null,savedSessionAvailable:false,sessionRemembered:false,sessionVaultAvailable:false,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,localReason:'The native workspace connection is unavailable. Reopen Pidailey or refresh.',serverStatus:'unknown',serverRuns:null,runs:[]};
 }
 export function normalizeState(raw) {
   if(!raw||typeof raw!=='object'||typeof raw.authenticated!=='boolean')return unavailableState();
-  if(raw.authenticated!==true)return {connected:true,authenticated:false,workspaceAccess:false,authPending:raw.authPending===true,pairing:raw.authPending===true?pendingPairing(raw):null,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,localReason:'Sign in to access your local workspace.',serverStatus:'unknown',serverRuns:null,runs:[]};
+  if(raw.authenticated!==true)return {connected:true,authenticated:false,workspaceAccess:false,authPending:raw.authPending===true,pairing:raw.authPending===true?pendingPairing(raw):null,savedSessionAvailable:raw.authPending!==true&&raw.savedSessionAvailable===true,sessionRemembered:false,sessionVaultAvailable:false,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,localReason:'Sign in to access your local workspace.',serverStatus:'unknown',serverRuns:null,runs:[]};
   const displayName=cleanText(raw.account?.displayName,254);
   const role=cleanText(raw.account?.role,40);
   const status=raw.account?.status;
@@ -262,13 +262,13 @@ export function normalizeState(raw) {
   if(!displayName||!role||!['approved','pending'].includes(status)||sessionGeneration===null||freshForSeconds===null||typeof raw.workspaceAccess!=='boolean')return unavailableState();
   const workspaceAccess=raw.workspaceAccess===true&&status==='approved'&&['Full access','Read only'].includes(role);
   const account={displayName,role,status};
-  const common={connected:true,authenticated:true,workspaceAccess,authPending:false,pairing:null,sessionGeneration,freshForSeconds,account};
-  if(!workspaceAccess)return {...common,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,localReason:'Workflow access is not available for this account.',serverStatus:'unknown',serverRuns:null,runs:[]};
+  const common={connected:true,authenticated:true,workspaceAccess,authPending:false,pairing:null,savedSessionAvailable:false,sessionVaultAvailable:raw.sessionVaultAvailable===true,sessionRemembered:raw.sessionVaultAvailable===true&&raw.sessionRemembered===true,sessionGeneration,freshForSeconds,account};
+  if(!workspaceAccess)return {...common,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,localReason:'Workflow access is not available for this account.',serverStatus:'unknown',serverRuns:null,runs:[]};
   const full=role==='Full access';
   const localAvailable=raw.localAvailable===true;
   const serverStatus=['online','offline','unknown'].includes(raw.serverStatus)?raw.serverStatus:'unknown';
   const knownReasons=['Local execution is unavailable on this OS until its workspace isolation is verified.','The private local runtime or workspace is unavailable.'];
-  const noLocal={...common,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,localReason:knownReasons.includes(raw.localReason)?raw.localReason:'Local execution is not available for this session.',serverStatus,serverRuns:null,runs:[]};
+  const noLocal={...common,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,localReason:knownReasons.includes(raw.localReason)?raw.localReason:'Local execution is not available for this session.',serverStatus,serverRuns:null,runs:[]};
   const invalidLocal={...noLocal,localReason:'The local run data could not be verified.'};
   const seen=new Set(),runs=[];
   if(!localAvailable)return noLocal;
@@ -281,9 +281,11 @@ export function normalizeState(raw) {
     const validInstance=typeof item.runInstance==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(item.runInstance);
     const validRevision=Number.isSafeInteger(item.revision)&&item.revision>0;
     if(!validInstance||!validRevision)return invalidLocal;
-    runs.push({runId:item.runId,graph:item.graph,runType:item.runType,title:item.title,status:item.status,runInstance:item.runInstance,revision:item.revision,canDelete:full&&item.canDelete===true});
+    const reviewActions=full&&item.canReview===true?normalizeReviewActions(item.reviewActions,item.graph):[];
+    const agentActions=full&&raw.agentMcpAvailable===true?normalizeAgentActions(item.agentActions,item.graph):[];
+    runs.push({runId:item.runId,graph:item.graph,runType:item.runType,title:item.title,status:item.status,runInstance:item.runInstance,revision:item.revision,canDelete:full&&item.canDelete===true,reviewActions,agentActions});
   }
-  return {...common,localAvailable:true,canCreate:full&&raw.canCreate===true,cliAvailable:raw.cliAvailable===true,mcpAvailable:raw.mcpAvailable===true,localReason:'',serverStatus,serverRuns:null,runs};
+  return {...common,localAvailable:true,canCreate:full&&raw.canCreate===true,cliAvailable:raw.cliAvailable===true,mcpAvailable:raw.mcpAvailable===true,agentMcpAvailable:full&&raw.agentMcpAvailable===true,localReason:'',serverStatus,serverRuns:null,runs};
 }
 export function buildDeleteRequest(run){
  if(!run?.canDelete||typeof run.runId!=='string'||!localId.test(run.runId)||!Object.hasOwn(GRAPHS,run.graph)||typeof run.runInstance!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(run.runInstance)||!Number.isSafeInteger(run.revision)||run.revision<1)return null;
@@ -313,7 +315,128 @@ export function buildMcpDecision(view,approve){
  if(view?.phase!=='approve'||view.decisionPending||!view.peer||typeof view.attemptId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(view.attemptId)||typeof approve!=='boolean')return null;
  return {attemptId:view.attemptId,approve};
 }
-const COMMANDS = Object.freeze(['local_workspace_state','native_login','native_logout','local_create_run','local_delete_run','native_cli','native_server_runs','native_mcp_start','native_mcp_status','native_mcp_decide','native_mcp_cancel']);
+const REVIEW_GATES=Object.freeze(['topic','storyline','render','final']);
+function normalizeReviewActions(raw,graph){
+ if(!Array.isArray(raw)||raw.length>GRAPHS[graph].length)return [];
+ const seen=new Set(),actions=[];
+ for(const a of raw){
+   if(!a||!GRAPHS[graph].some(s=>s.id===a.stageId)||seen.has(a.stageId)||!Number.isSafeInteger(a.expectedAttempt)||a.expectedAttempt<1||a.expectedAttempt>8||!['preclaim','review'].includes(a.kind))return [];
+   seen.add(a.stageId);actions.push({stageId:a.stageId,expectedAttempt:a.expectedAttempt,kind:a.kind});
+ }
+ return actions;
+}
+export function buildReviewTarget(run,action){
+ if(!run||!action||!localId.test(run.runId)||!Object.hasOwn(GRAPHS,run.graph)||!Number.isSafeInteger(run.revision)||run.revision<1||
+    typeof run.runInstance!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(run.runInstance)||
+    !run.reviewActions?.some(a=>a.stageId===action.stageId&&a.kind===action.kind&&a.expectedAttempt===action.expectedAttempt))return null;
+ return {runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:run.revision,stageId:action.stageId,expectedAttempt:action.expectedAttempt};
+}
+function reviewIdentity(raw,target,revision=target.expectedRevision){
+ return raw?.scope==='local_only'&&raw.mode==='local'&&raw.runId===target.runId&&raw.graph===target.graph&&
+    raw.runInstance===target.runInstance&&raw.revision===revision&&raw.stageId===target.stageId&&raw.attempt===target.expectedAttempt&&
+    raw.approvalScope==='local_operator_metadata_only'&&raw.canonicalOwnerAuthorized===false&&raw.cloudCompleted===false&&raw.publicationAuthorized===false;
+}
+export function normalizeReviewDetails(raw,target,kind){
+ if(!raw||!target||!['preclaim','review'].includes(kind)||raw.kind!==kind||!reviewIdentity(raw,target)||
+    raw.state!==(kind==='preclaim'?'assigned':'awaiting_review')||!AGENTS.includes(raw.agent)||
+    typeof raw.reviewSha!=='string'||!/^[a-f0-9]{64}$/.test(raw.reviewSha)||raw.reviewSha==='0'.repeat(64)||
+    typeof raw.canApprove!=='boolean'||typeof raw.canReject!=='boolean'||typeof raw.gateApproved!=='boolean'||
+    !['verified','invalid'].includes(raw.manifestIntegrity)||!Array.isArray(raw.requiredReviewGates)||
+    raw.requiredReviewGates.length>REVIEW_GATES.length||new Set(raw.requiredReviewGates).size!==raw.requiredReviewGates.length||
+    raw.requiredReviewGates.some(g=>!REVIEW_GATES.includes(g))||
+    !Array.isArray(raw.artifacts)||raw.artifacts.length>96)return null;
+ if(raw.requiredGate!==null&&!REVIEW_GATES.includes(raw.requiredGate))return null;
+ if(kind==='preclaim'&&(!REVIEW_GATES.includes(raw.requiredGate)||raw.requiredReviewGates.length!==0||raw.canReject))return null;
+ const artifacts=[],seen=new Set();
+ for(const a of raw.artifacts){
+   if(!a||!['dependency','submitted'].includes(a.source)||!GRAPHS[target.graph]?.some(s=>s.id===a.stageId)||
+      !Number.isSafeInteger(a.attempt)||a.attempt<1||a.attempt>8||
+      (a.source==='submitted'&&(kind!=='review'||a.stageId!==target.stageId||a.attempt!==target.expectedAttempt))||
+      (a.source==='dependency'&&a.stageId===target.stageId)||
+      !cleanText(a.role,64)||!cleanText(a.artifactName,128)||!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(a.artifactName)||a.artifactName.endsWith('.')||
+      typeof a.sha256!=='string'||!/^[a-f0-9]{64}$/.test(a.sha256)||a.sha256==='0'.repeat(64)||
+      !Number.isSafeInteger(a.sizeBytes)||a.sizeBytes<1||a.sizeBytes>2147483648)return null;
+   const key=JSON.stringify([a.stageId,a.attempt,a.artifactName]);
+   if(seen.has(key))return null;seen.add(key);
+   artifacts.push({source:a.source,stageId:a.stageId,attempt:a.attempt,role:a.role,name:a.artifactName,sha256:a.sha256,sizeBytes:a.sizeBytes});
+ }
+ if(kind==='review'&&!artifacts.some(a=>a.source==='submitted'))return null;
+ const gateConsistent=kind==='preclaim'?!raw.gateApproved:!raw.requiredGate||raw.gateApproved;
+ return {kind,target:{...target},reviewSha:raw.reviewSha,agent:raw.agent,manifestIntegrity:raw.manifestIntegrity,requiredGate:raw.requiredGate,requiredReviewGates:[...raw.requiredReviewGates],artifacts,
+   canApprove:raw.canApprove&&raw.manifestIntegrity==='verified'&&gateConsistent,canReject:raw.canReject&&kind==='review'};
+}
+export function reviewReceiptMatches(raw,operation){
+ if(!operation?.request)return false;
+ const r=operation.request;
+ if(!reviewIdentity(raw,r,r.expectedRevision+1)||raw.reviewSha!==r.reviewSha)return false;
+ return operation.command==='local_approve_gate'?raw.state==='assigned'&&raw.gateApproved===true:
+    operation.command==='local_review_stage'&&raw.state===(r.decision==='approve'?'approved_local':'rejected_local');
+}
+export function buildReviewDecision(details,decision,confirmed,confirmedGates=[]){
+ if(!details||confirmed!==true||!['approve','reject'].includes(decision)||
+    (decision==='approve'?!details.canApprove:!details.canReject)||!Array.isArray(confirmedGates))return null;
+ const common={...details.target,reviewSha:details.reviewSha,confirmed:true};
+ if(details.kind==='preclaim')return decision==='approve'&&confirmedGates.length===0?{command:'local_approve_gate',request:{...common,gate:details.requiredGate}}:null;
+ const expected=decision==='approve'?details.requiredReviewGates:[];
+ if(confirmedGates.length!==expected.length||new Set(confirmedGates).size!==expected.length||confirmedGates.some(g=>!expected.includes(g)))return null;
+ return {command:'local_review_stage',request:{...common,decision,confirmedGates:[...confirmedGates]}};
+}
+function normalizeAgentActions(raw,graph){
+ if(!Array.isArray(raw)||raw.length>GRAPHS[graph].length)return [];
+ const seen=new Set(),actions=[];
+ for(const a of raw){
+   if(!a||!GRAPHS[graph].some(s=>s.id===a.stageId)||seen.has(a.stageId)||!AGENTS.includes(a.agentId)||
+      !Number.isSafeInteger(a.attempt)||a.attempt<1||a.attempt>8)return [];
+   seen.add(a.stageId);actions.push({stageId:a.stageId,agentId:a.agentId,attempt:a.attempt});
+ }
+ return actions;
+}
+export function buildAgentTarget(run,action){
+ if(!run||!action||typeof run.runId!=='string'||!localId.test(run.runId)||!Object.hasOwn(GRAPHS,run.graph)||
+    !Number.isSafeInteger(run.revision)||run.revision<1||typeof run.runInstance!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(run.runInstance)||
+    !run.agentActions?.some(a=>a.stageId===action.stageId&&a.agentId===action.agentId&&a.attempt===action.attempt))return null;
+ return {runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:run.revision,stageId:action.stageId,agentId:action.agentId,attempt:action.attempt};
+}
+function agentTargetFrom(raw){
+ if(!raw||typeof raw.runId!=='string'||!localId.test(raw.runId)||!Object.hasOwn(GRAPHS,raw.graph)||
+    typeof raw.runInstance!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(raw.runInstance)||
+    !Number.isSafeInteger(raw.revision)||raw.revision<1||!GRAPHS[raw.graph].some(s=>s.id===raw.stageId)||
+    !AGENTS.includes(raw.agentId)||!Number.isSafeInteger(raw.attempt)||raw.attempt<1||raw.attempt>8)return null;
+ return {runId:raw.runId,graph:raw.graph,runInstance:raw.runInstance,expectedRevision:raw.revision,stageId:raw.stageId,agentId:raw.agentId,attempt:raw.attempt};
+}
+function agentMatch(target,expected){return !expected||!!target&&Object.entries(expected).every(([k,v])=>target[k]===v);}
+export function normalizeAgentPair(raw,expected=null){
+ if(!raw||typeof raw!=='object')return null;
+ const phase=raw.phase??'confirmScope';
+ if(phase==='ended')return {phase,attemptId:null,target:null};
+ if(phase==='confirmScope'){
+   const s=raw.phase?raw.selection:raw;
+   const target=agentTargetFrom(s);
+   if(!target||!agentMatch(target,expected)||s.scope!=='assigned_local_agent'||s.canReadTask!==true||s.canClaim!==true||s.canUpdateProgress!==true||
+      s.canSubmitManifest!==true||s.canApprove!==false||s.canPublish!==false||typeof s.confirmationId!=='string'||!/^[a-f0-9]{32}$/.test(s.confirmationId)||
+      !Number.isSafeInteger(s.expiresIn)||s.expiresIn<1||s.expiresIn>60)return null;
+   return {phase,target,confirmationId:s.confirmationId,expiresIn:s.expiresIn,attemptId:null};
+ }
+ if(!['waiting','approvePeer','active'].includes(phase)||raw.scope?.mode!=='assigned_agent')return null;
+ const target=agentTargetFrom(raw.scope);
+ if(!target||!agentMatch(target,expected)||!Number.isSafeInteger(raw.scope.expiresAt)||raw.scope.expiresAt<1||
+    typeof raw.attemptId!=='string'||!/^[a-f0-9]{32}$/.test(raw.attemptId)||
+    !Number.isSafeInteger(raw.expiresIn)||raw.expiresIn<1||raw.expiresIn>(phase==='waiting'?90:phase==='approvePeer'?30:900))return null;
+ // Reuse the independent read-only MCP path/peer validation. Only the
+ // dedicated fixed companion executable differs; never execute either.
+ const view=normalizeMcpState({...raw,phase:phase==='approvePeer'?'approve':phase});
+ if(!view||(phase==='waiting'&&!view.command))return null;
+ const command=view.commandKind==='config'?JSON.stringify({command:'pidailey-local-agent-mcp',args:['--socket',raw.socketPath]}):
+   view.command?view.command.replace(/^pidailey-local-mcp /,'pidailey-local-agent-mcp '):null;
+ return {phase,target,attemptId:raw.attemptId,confirmationId:null,expiresIn:raw.expiresIn,peer:view.peer,decisionPending:view.decisionPending,command,commandKind:view.commandKind};
+}
+export function buildAgentPairDecision(view,approve){
+ if(!view||typeof approve!=='boolean')return null;
+ if(view.phase==='confirmScope'&&/^[a-f0-9]{32}$/.test(view.confirmationId??''))return {command:'native_agent_mcp_confirm',request:{confirmationId:view.confirmationId,approve}};
+ if(view.phase==='approvePeer'&&!view.decisionPending&&view.peer&&/^[a-f0-9]{32}$/.test(view.attemptId??''))return {command:'native_agent_mcp_decide',request:{attemptId:view.attemptId,approve}};
+ return null;
+}
+const COMMANDS = Object.freeze(['local_workspace_state','native_login','native_logout','local_create_run','local_delete_run','native_cli','native_server_runs','native_mcp_start','native_mcp_status','native_mcp_decide','native_mcp_cancel','native_session_resume','native_session_remember','native_session_forget','local_review_details','local_approve_gate','local_review_stage','native_agent_mcp_prepare','native_agent_mcp_confirm','native_agent_mcp_status','native_agent_mcp_decide','native_agent_mcp_cancel']);
 // The renderer is not an authority. Native runtime MUST check local window origin/label
 // and verified principal on each operation; browser and unknown command calls are refused.
 export function createTransport(tauri) {
@@ -322,7 +445,7 @@ export function createTransport(tauri) {
   available:!!invoke,
   call(command,request){
     if(!invoke||!COMMANDS.includes(command))return Promise.reject(new Error('Native command unavailable'));
-    const mutation=command==='local_create_run'||command==='local_delete_run'||command==='native_mcp_decide';
+    const mutation=command==='local_create_run'||command==='local_delete_run'||command==='native_mcp_decide'||command==='local_review_details'||command==='local_approve_gate'||command==='local_review_stage'||command==='native_agent_mcp_prepare'||command==='native_agent_mcp_confirm'||command==='native_agent_mcp_decide';
     if(mutation&&(!request||typeof request!=='object'))return Promise.reject(new Error('Invalid request'));
     return Promise.resolve().then(()=>invoke(command,mutation?{request}:{}));
   }

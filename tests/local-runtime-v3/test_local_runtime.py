@@ -82,8 +82,8 @@ class LocalLifecycle(unittest.TestCase):
     def test_foreign_and_readonly_accounts(self):
         run=self.create()
         with self.assertRaises(StoreError):
-            LocalWorkspace(self.root,lambda:principal(ACCOUNT_B))
-        reader=LocalWorkspace(self.root,lambda:principal(access="read_only"))
+            LocalWorkspace(self.root,lambda p=principal(ACCOUNT_B):p)
+        reader=LocalWorkspace(self.root,lambda p=principal(access="read_only"):p)
         self.assertFalse(reader.status(run["run_id"])["can_delete"])
         self.assertRaises(StoreError,self.delete,run,reader)
         self.assertRaises(StoreError,self.create,reader)
@@ -118,7 +118,7 @@ class LocalLifecycle(unittest.TestCase):
         self.assertRaises(StoreError,self.e.approve_gate,run["run_id"],"01-autoclip","topic","reviewed")
         self.e.approve_gate(run["run_id"],"01-autoclip","topic","local authorized source",expected_attempt=1)
         self.assertEqual(self.e.status(run["run_id"])["revision"],2)
-        agent=LocalWorkspace(self.root,lambda:principal(agent_id="muse")).agent()
+        agent=LocalWorkspace(self.root,lambda p=principal(agent_id="muse"):p).agent()
         self.assertEqual(agent.claim(run["run_id"],"01-autoclip")["state"],"claimed")
         current=self.e.status(run["run_id"])
         self.assertFalse(current["can_delete"])
@@ -139,13 +139,34 @@ class LocalLifecycle(unittest.TestCase):
         self.assertEqual(agent.list_runs()["runs"],[])
         self.assertRaises(StoreError,agent.get_stage,run["run_id"],"01-autoclip")
 
+    def test_exact_scoped_submission_guard(self):
+        # Execute the actual new exact-identity branch using the existing
+        # verified POSIX file reader; Win32 reader itself exercises separate tests.
+        run=self.create()
+        self.e.approve_gate(run["run_id"],"01-autoclip","topic","synthetic fixture",expected_attempt=1)
+        a=LocalWorkspace(self.root,lambda p=principal(agent_id="muse"):p).agent()
+        projection=a.claim(run["run_id"],"01-autoclip")
+        self.assertEqual(projection["run_instance"],run["run_instance"])
+        folder=a.output_dir(run["run_id"],"01-autoclip")
+        (folder/"01-autoclip.md").write_bytes(b"synthetic evidence")
+        (folder/"result.mp4").write_bytes(b"synthetic artifact")
+        args={"expected_attempt":1,"expected_graph":"clip-v9","expected_run_instance":run["run_instance"]}
+        for invalid in ({"expected_attempt":2},{"expected_graph":"short-v7"},{"expected_run_instance":"f"*32}):
+            with self.assertRaises(StoreError):
+                a.submit(run["run_id"],"01-autoclip",{"final_video":["result.mp4"]},**{**args,**invalid})
+        self.assertEqual(self.e.status(run["run_id"])["stages"][0]["state"],"claimed")
+        result=a.submit(run["run_id"],"01-autoclip",{"final_video":["result.mp4"]},**args)
+        self.assertEqual(result["validation"],"manifest_only")
+        self.assertFalse(result["cloud_completed"])
+        self.assertEqual(self.e.status(run["run_id"])["stages"][0]["state"],"awaiting_review")
+
     def test_delete_claim_race(self):
         # Gate exists, both claim and stale exact-revision delete race in SQLite.
         run=self.create()
         self.e.approve_gate(run["run_id"],"01-autoclip","topic","local authorized source",expected_attempt=1)
         run=self.e.status(run["run_id"])
         user=LocalWorkspace(self.root,self.provider)
-        agent=LocalWorkspace(self.root,lambda:principal(agent_id="muse")).agent()
+        agent=LocalWorkspace(self.root,lambda p=principal(agent_id="muse"):p).agent()
         gate=threading.Barrier(2)
         def task(fn):
             gate.wait(timeout=5)
@@ -169,8 +190,8 @@ class LocalLifecycle(unittest.TestCase):
         self.assertEqual(a["topic"],"Original topic")
         b=self.e.create("local-short-ref","short-v7","Reference",SHORT_AGENTS,run_type="reference",reference_url=REF)
         self.assertEqual(b["reference_url"],REF_CANON)
-        first=LocalWorkspace(self.root,lambda:principal(agent_id="chatgpt")).agent()
-        later=LocalWorkspace(self.root,lambda:principal(agent_id="gemini")).agent()
+        first=LocalWorkspace(self.root,lambda p=principal(agent_id="chatgpt"):p).agent()
+        later=LocalWorkspace(self.root,lambda p=principal(agent_id="gemini"):p).agent()
         self.assertEqual(first.get_stage(a["run_id"],"01-reference")["intake"],{"run_type":"original","topic":"Original topic"})
         self.assertEqual(first.get_stage(b["run_id"],"01-reference")["intake"],{"run_type":"reference","reference_url":REF_CANON})
         self.assertNotIn("intake",later.get_stage(b["run_id"],"02-voiceover"))

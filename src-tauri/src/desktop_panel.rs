@@ -1,4 +1,4 @@
-//! Single on-demand bundled native settings surface, with no remote IPC.
+//! Shared on-demand bundled native panel reducer, with distinct exact local profiles and no remote IPC.
 use serde::Serialize;
 use std::sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}, Mutex};
 use tauri::{Manager, Theme, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
@@ -6,6 +6,18 @@ use tauri::{Manager, Theme, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 
 pub const LABEL: &str = "desktop-settings";
 const PAGE: &str = "/desktop-settings.html";
+const LOCAL_LABEL:&str="local-preview-settings";
+const LOCAL_PAGE:&str="/local-preview-settings.html";
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum Profile{Ordinary,LocalPreview}
+impl Profile{
+    fn label(self)->&'static str{match self{Self::Ordinary=>LABEL,Self::LocalPreview=>LOCAL_LABEL}}
+    fn page(self)->&'static str{match self{Self::Ordinary=>PAGE,Self::LocalPreview=>LOCAL_PAGE}}
+    fn page_url(self,url:&Url)->bool{local_origin(url)&&url.path()==self.page()}
+    fn permits(self,action:PanelAction)->bool{
+        self==Self::Ordinary || matches!(action,PanelAction::Section(Section::Settings|Section::Notifications|Section::About)|PanelAction::AppearanceOled|PanelAction::AppearanceContrast)
+    }
+}
 const PREFIX: &str = "/desktop-panel-action/";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,20 +92,26 @@ pub struct PanelData {
 /// Render only the exact trusted packaged local window. Every value becomes
 /// textContent; section and appearance have fixed enumerated meanings.
 pub fn update(app: &tauri::AppHandle, section: Section, data: &PanelData) {
-    let Some(window) = app.get_webview_window(LABEL) else { return };
-    if window.label() != LABEL || !window.url().ok().is_some_and(|u| panel_url(&u)) { return }
+    update_for(app,Profile::Ordinary,section,data);
+}
+fn update_for(app:&tauri::AppHandle,profile:Profile,section:Section,data:&PanelData){
+    let Some(window) = app.get_webview_window(profile.label()) else { return };
+    if window.label() != profile.label() || !window.url().ok().is_some_and(|u| profile.page_url(&u)) { return }
     let Ok(encoded) = serde_json::to_string(&(section.key(), data)) else { return };
     // U+2028/U+2029 are valid JSON string characters but escape them for older JS runtimes.
     let encoded = encoded.replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
     let script = format!(r#"(()=>{{const [section,data]={encoded};for(const key of ['settings','sdk','notifications','downloads','about','diagnostics','palette']){{const target=document.getElementById(key+'-summary');if(target)target.textContent=data[key]||'';const block=document.getElementById('section-'+key);if(block)block.hidden=key!==section;const nav=document.getElementById('nav-'+key);if(nav){{if(key===section)nav.setAttribute('aria-current','page');else nav.removeAttribute('aria-current');}}}}document.body.classList.toggle('high-contrast',data.high_contrast===true);}})()"#);
     // This is the single eval exception in the shell: the exact local panel,
     // rechecked above. No website JS, remote IPC, or untrusted script data.
-    if window.label() != LABEL || !window.url().ok().is_some_and(|u| panel_url(&u)) { return }
+    if window.label() != profile.label() || !window.url().ok().is_some_and(|u| profile.page_url(&u)) { return }
     let _ = window.eval(&script);
 }
 pub fn is_open(app: &tauri::AppHandle) -> bool {
-    app.get_webview_window(LABEL).is_some_and(|w| w.label() == LABEL
-        && w.url().ok().is_some_and(|u| panel_url(&u)))
+    is_open_for(app,Profile::Ordinary)
+}
+fn is_open_for(app:&tauri::AppHandle,profile:Profile)->bool{
+    app.get_webview_window(profile.label()).is_some_and(|w|w.label()==profile.label()
+        &&w.url().ok().is_some_and(|u|profile.page_url(&u)))
 }
 pub fn invalidate_pending(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<PanelState>() { state.intent.fetch_add(1, Ordering::AcqRel); }
@@ -111,18 +129,35 @@ impl PanelState {
     fn section(&self) -> Section { self.section.lock().map(|s| *s).unwrap_or(Section::Settings) }
     fn set_section(&self, section: Section) { if let Ok(mut s) = self.section.lock() { *s=section; } }
 }
-/// Main-thread native call only. The supplied callbacks are not exposed to the
+/// Trusted native call only. The supplied callbacks are not exposed to the
 /// remote webview; they capture only trusted native state.
 pub fn show(
     app: &tauri::AppHandle, section: Section,
     refresh: impl Fn(Section) -> PanelData + Send + Sync + 'static,
     action: impl Fn(PanelAction) + Send + Sync + 'static,
 ) -> tauri::Result<()> {
-    if let Some(existing) = app.get_webview_window(LABEL) {
+    show_profile(app,Profile::Ordinary,section,refresh,action)
+}
+/// Standalone profile: narrow native settings actions only. Unlike the remote
+/// shell, this has no SDK/network/notification/website dispatcher.
+pub fn show_local_preview(
+    app:&tauri::AppHandle,section:Section,
+    refresh:impl Fn(Section)->PanelData+Send+Sync+'static,
+    action:impl Fn(PanelAction)+Send+Sync+'static,
+)->tauri::Result<()>{
+    show_profile(app,Profile::LocalPreview,section,refresh,action)
+}
+fn show_profile(
+    app:&tauri::AppHandle,profile:Profile,section:Section,
+    refresh:impl Fn(Section)->PanelData+Send+Sync+'static,
+    action:impl Fn(PanelAction)+Send+Sync+'static,
+)->tauri::Result<()>{
+    if !profile.permits(PanelAction::Section(section)){return Ok(());}
+    if let Some(existing) = app.get_webview_window(profile.label()) {
         // Section navigation is explicitly fixed; reuse only the exact local panel.
-        if existing.url().ok().is_some_and(|u| panel_url(&u)) {
+        if existing.url().ok().is_some_and(|u| profile.page_url(&u)) {
             if let Some(state) = app.try_state::<PanelState>() { state.set_section(section); }
-            update(app, section, &refresh(section));
+            update_for(app,profile,section,&refresh(section));
             let _ = existing.show(); let _ = existing.set_focus();
             return Ok(())
         }
@@ -146,13 +181,13 @@ pub fn show(
     let nav_app = app.clone(); let nav_state = state.clone();
     let nav_refresh = refresh.clone(); let nav_action = action.clone();
     let page_state = state.clone(); let page_refresh = refresh.clone();
-    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("desktop-settings.html".into()))
+    let window = WebviewWindowBuilder::new(app, profile.label(), WebviewUrl::App(profile.page().trim_start_matches('/').into()))
         .title("Pidailey Desktop settings").inner_size(720.0, 620.0).min_inner_size(440.0, 400.0)
         .theme(Some(Theme::Dark)).devtools(false)
         .on_navigation(move |url| {
-            if panel_url(url) { return nav_state.current(instance) }
+            if profile.page_url(url) { return nav_state.current(instance) }
             let Some(what) = action_url(url) else { return false };
-            if !nav_state.current(instance) { return false }
+            if !nav_state.current(instance) || !profile.permits(what) { return false }
             // Superseded queued actions cannot reverse a newer local choice.
             let intent = nav_state.intent.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
             let handle = nav_app.clone(); let state = nav_state.clone();
@@ -162,29 +197,30 @@ pub fn show(
             let _ = tauri::async_runtime::spawn(async move {
                 let dispatch = handle.clone();
                 let _ = handle.run_on_main_thread(move || {
-                    if !state.current(instance) || !is_open(&dispatch) { return }
+                    if !state.current(instance) || !is_open_for(&dispatch,profile) { return }
                     if !state.latest(intent) { return }
                     if let PanelAction::Section(next) = what {
                         state.set_section(next);
                         action(what);
                     } else { action(what); }
                     let section = state.section();
-                    update(&dispatch, section, &refresh(section));
+                    update_for(&dispatch,profile,section,&refresh(section));
                 });
             });
             false
         })
         .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_download(|_, _| false)
         .on_page_load(move |webview, payload| {
-            if payload.event() != PageLoadEvent::Finished || !panel_url(payload.url())
+            if payload.event() != PageLoadEvent::Finished || !profile.page_url(payload.url())
                 || !page_state.current(instance) { return }
             let app = webview.app_handle().clone(); let state = page_state.clone(); let refresh = page_refresh.clone();
             let _ = tauri::async_runtime::spawn(async move {
                 let dispatch = app.clone();
                 let _ = app.run_on_main_thread(move || {
-                    if state.current(instance) && is_open(&dispatch) {
+                    if state.current(instance) && is_open_for(&dispatch,profile) {
                         let section = state.section();
-                        update(&dispatch, section, &refresh(section));
+                        update_for(&dispatch,profile,section,&refresh(section));
                     }
                 });
             });
@@ -221,6 +257,24 @@ mod tests {
         state.epoch.fetch_add(1,Ordering::AcqRel);
         state.alive.store(true,Ordering::Release);
         assert!(!state.current(1));
+    }
+    #[test] fn local_preview_is_separate_and_action_allowlist_is_exact(){
+        use PanelAction::*;
+        assert!(Profile::LocalPreview.page_url(&u("tauri://localhost/local-preview-settings.html")));
+        assert!(!Profile::LocalPreview.page_url(&u("tauri://localhost/desktop-settings.html")));
+        assert!(!Profile::Ordinary.page_url(&u("tauri://localhost/local-preview-settings.html")));
+        assert!(!Profile::LocalPreview.page_url(&u("https://workflow.pidailey.workers.dev/local-preview-settings.html")));
+        for a in [Section(self::Section::Settings),Section(self::Section::Notifications),Section(self::Section::About),AppearanceOled,AppearanceContrast]{
+            assert!(Profile::LocalPreview.permits(a));
+        }
+        for a in [Section(self::Section::Sdk),Section(self::Section::Downloads),Section(self::Section::Palette),Section(self::Section::Diagnostics),
+                  StartupEnable,StartupDisable,ResourceSaving,ResourceStandard,SdkDetect,SdkCheckVersion,SdkCheckLatest,Terminal,
+                  NotificationEnable,NotificationRemember,NotificationResume,NotificationDisable,NotificationForget,NotificationClear,
+                  NotificationOpenWorkflow,NotificationOpenConsole,Workflow,Console,Refresh,Browser,NotificationToggle,RetryConnection,
+                  DownloadAllowNext,DownloadCancelApproval,DownloadOpenFolder,DownloadRefresh,ReleaseNotes,FeedbackDraft]{
+            assert!(!Profile::LocalPreview.permits(a));
+            assert!(Profile::Ordinary.permits(a));
+        }
     }
     #[test] fn exact_panel_page_only() {
         for url in ["tauri://localhost/desktop-settings.html","http://tauri.localhost/desktop-settings.html","https://tauri.localhost/desktop-settings.html"] {

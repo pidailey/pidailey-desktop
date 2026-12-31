@@ -1,0 +1,50 @@
+name: Verify installed Windows desktop workspace
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Exact successful desktop-build Actions run ID
+        required: true
+        type: string
+      expected_commit_sha:
+        description: Exact full 40-character commit SHA of that build
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: pidailey-desktop-windows-preview-smoke
+  cancel-in-progress: false
+
+jobs:
+  windows-installed:
+    if: github.repository == 'pidailey/pidailey-desktop' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - name: Check out smoke-test source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify exact Windows artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p "test_windows_preview_artifact.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/verify-windows-preview-artifact.py "$env:RUNNER_TEMP/pidailey-verified-windows"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install and verify signed-out native workspace (interactive desktop required)
+        shell: powershell
+        run: |
+          $packages = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/pidailey-verified-windows" -File -Filter '*-setup.exe')
+          if ($packages.Count -ne 1) { throw "Expected exactly one verified NSIS artifact" }
+          & scripts/windows-installed-preview-smoke.ps1 -Installer $packages[0].FullName

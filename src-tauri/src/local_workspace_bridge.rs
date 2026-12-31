@@ -11,14 +11,18 @@ use tauri::{AppHandle, Manager, State, Url, WebviewWindow};
 const ERROR: &str = "The local workspace is unavailable.";
 const PAIR_RATE: Duration = Duration::from_secs(5);
 #[derive(Clone)]
-pub struct Bridge { inner: Arc<Mutex<Inner>>, pub(crate) mcp: crate::local_mcp_pair::PairState }
+pub struct Bridge { inner: Arc<Mutex<Inner>>, pub(crate) mcp: crate::local_mcp_pair::PairState, pub(crate) agent_mcp: crate::local_agent_pair::AgentPairState, pub(crate) mcp_mode: Arc<Mutex<()>> }
 struct Inner { auth: Option<DesktopAuth>, pair: Option<Pair>, last_poll: Option<Instant> }
 struct Pair { code:String, deadline:Instant }
 
 impl Bridge {
-    pub fn new() -> Self { Self { inner: Arc::new(Mutex::new(Inner {
-        auth: DesktopAuth::new().ok(), pair: None, last_poll: None
-    })),mcp:crate::local_mcp_pair::PairState::default() } }
+    pub fn new(app_local:Option<std::path::PathBuf>) -> Self {
+        let mut auth=DesktopAuth::new().ok();
+        if let (Some(auth),Some(base))=(auth.as_mut(),app_local){
+            let _=auth.configure_session_vault(&base.join("desktop-session-vault").join(crate::desktop_session_vault::MARKER_NAME));
+        }
+        Self{inner:Arc::new(Mutex::new(Inner{auth,pair:None,last_poll:None})),mcp:crate::local_mcp_pair::PairState::default(),agent_mcp:crate::local_agent_pair::AgentPairState::default(),mcp_mode:Arc::new(Mutex::new(()))}
+    }
 }
 
 fn approval_url(raw: &str) -> Option<Url> {
@@ -40,8 +44,17 @@ fn pending(pair: &Pair) -> Option<Value> {
 }
 
 fn empty(reason: &str) -> Value {
-    json!({"authenticated":false,"authPending":false,"workspaceAccess":false,"localAvailable":false,
-        "canCreate":false,"mcpAvailable":false,"cliAvailable":false,"localReason":reason,"serverStatus":"unknown","runs":[]})
+    json!({"authenticated":false,"authPending":false,"workspaceAccess":false,"savedSessionAvailable":false,"sessionVaultAvailable":false,"sessionRemembered":false,"localAvailable":false,
+        "canCreate":false,"mcpAvailable":false,"agentMcpAvailable":false,"cliAvailable":false,"localReason":reason,"serverStatus":"unknown","runs":[]})
+}
+
+fn vault_view(view:&mut Value,auth:&DesktopAuth){
+    if view.get("authenticated").and_then(Value::as_bool)==Some(true){
+        view["sessionVaultAvailable"]=json!(auth.session_vault_supported());
+        view["sessionRemembered"]=json!(auth.remembered_session_active());
+    }else if view.get("authPending").and_then(Value::as_bool)!=Some(true){
+        view["savedSessionAvailable"]=json!(auth.saved_resume_available());
+    }
 }
 
 fn account_view(a: &crate::desktop_auth::AccountSnapshot) -> Value {
@@ -82,7 +95,7 @@ fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
     let principal=match auth.verify_principal() {
         Ok(p)=>p,
         Err(err)=>{
-            bridge.mcp.cancel();
+            bridge.cancel_mcp();
             let mut view=empty(&err.to_string());
             // A real verified pending account may sign out or request approval,
             // but must never be presented as having workspace access.
@@ -94,13 +107,15 @@ fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
                 view["account"]=account_view(a);
                 view["serverStatus"]=json!("online");
             }
+            vault_view(&mut view,auth);
             return Ok(view);
         }
     };
     let view=auth.snapshot().map(account_view).ok_or_else(|| ERROR.to_owned())?;
     let mut output=json!({"authenticated":true,"authPending":false,"workspaceAccess":true,"freshForSeconds":auth.fresh_for_seconds().unwrap_or(1),"account":view,
-        "localAvailable":false,"canCreate":false,"mcpAvailable":false,"cliAvailable":false,"serverStatus":"online","runs":[]});
+        "localAvailable":false,"canCreate":false,"mcpAvailable":false,"agentMcpAvailable":false,"cliAvailable":false,"serverStatus":"online","runs":[]});
     output["sessionGeneration"]=json!(principal.generation);
+    vault_view(&mut output,auth);
     if !local_runtime_process::supported() {
         output["localReason"]=json!("Local execution is unavailable on this OS until its workspace isolation is verified.");
         return Ok(output);
@@ -113,11 +128,12 @@ fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
             output["localAvailable"]=json!(true);
             output["canCreate"]=json!(full);
             output["mcpAvailable"]=json!(cfg!(target_os="linux"));
+            output["agentMcpAvailable"]=json!(cfg!(target_os="linux") && full && local_runtime_process::agent_runtime_available(app,&encoded));
             output["cliAvailable"]=json!(sdk_available(app));
         }
         _=>{output["localReason"]=json!("The private local runtime or workspace is unavailable.");}
     }
-    let Some(remaining)=auth.fresh_for_seconds() else {return Ok(empty("Refresh to verify your session."));};
+    let Some(remaining)=auth.fresh_for_seconds() else {bridge.cancel_mcp();return Ok(empty("Refresh to verify your session."));};
     output["freshForSeconds"]=json!(remaining);
     Ok(output)
 }
@@ -138,6 +154,7 @@ pub async fn native_login(window:WebviewWindow,state:State<'_,Bridge>)->Result<V
         let Inner {auth,pair,last_poll}= &mut *inner;
         let auth=auth.as_mut().ok_or_else(||ERROR.to_owned())?;
         if auth.has_pending(){return pair.as_ref().and_then(pending).ok_or_else(||ERROR.to_owned());}
+        bridge.cancel_mcp();
         let login=auth.start().map_err(|e|e.to_string())?;
         let Some(url)=approval_url(&login.approval_url) else {auth.cancel();return Err(ERROR.to_owned());};
         if open::that_detached(url.as_str()).is_err(){auth.cancel();return Err("Could not open the sign-in browser.".to_owned());}
@@ -153,8 +170,9 @@ pub async fn native_logout(window:WebviewWindow,state:State<'_,Bridge>)->Result<
     local_workspace_window::require_visible(&window).map_err(str::to_owned)?;
     let bridge=state.inner().clone();
     tauri::async_runtime::spawn_blocking(move||{
-        bridge.mcp.cancel();
+        bridge.cancel_mcp();
         let mut inner=bridge.inner.lock().map_err(|_|ERROR.to_owned())?;
+        bridge.cancel_mcp();
         inner.pair=None; inner.last_poll=None;
         if let Some(auth)=inner.auth.as_mut(){auth.logout().map_err(|e|e.to_string())?;}
         Ok(empty("Sign in to access your workspace."))
@@ -213,6 +231,86 @@ pub async fn local_delete_run(window:WebviewWindow,state:State<'_,Bridge>,reques
     tauri::async_runtime::spawn_blocking(move||mutate(&bridge,&app,"delete",args)).await.map_err(|_|ERROR.to_owned())?
 }
 
+// Typed human-only gate/review controls. Request values identify a revision;
+// they never convey account or agent authority. The runtime rechecks the
+// creator, graph, immutable instance, exact attempt and manifest in its
+// transaction. No automatic review or mutation replay.
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct ReviewRequest {
+    run_id:String, graph:String, run_instance:String, expected_revision:u64,
+    stage_id:String, expected_attempt:u32,
+}
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct GateRequest {
+    run_id:String, graph:String, run_instance:String, expected_revision:u64,
+    stage_id:String, expected_attempt:u32, gate:String, review_sha:String, confirmed:bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase",deny_unknown_fields)]
+pub struct StageReviewRequest {
+    run_id:String, graph:String, run_instance:String, expected_revision:u64,
+    stage_id:String, expected_attempt:u32, decision:String, review_sha:String,
+    confirmed_gates:Vec<String>, confirmed:bool,
+}
+fn hex_exact(value:&str,len:usize)->bool{
+    value.len()==len&&value.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))
+}
+fn stage_in_graph(graph:&str,stage:&str)->bool{
+    match graph{
+        "short-v7"|"video-v8-reference"=>matches!(stage,"01-reference"|"02-voiceover"|"03-production"|"04-upload"),
+        "video-v8-topic"=>matches!(stage,"01-research"|"02-storyboard"|"03-voiceover"|"04-assembly"|"05-render"|"06-upload"),
+        "clip-v9"=>matches!(stage,"01-autoclip"|"02-upload"),
+        _=>false,
+    }
+}
+fn review_args(r:ReviewRequest)->Result<Value,String>{
+    if !valid_id(&r.run_id)||!stage_in_graph(&r.graph,&r.stage_id)||!hex_exact(&r.run_instance,32)
+        ||!(1..=2_147_483_647).contains(&r.expected_revision)||r.expected_attempt==0 {
+        return Err("Invalid review selection.".to_owned());
+    }
+    Ok(json!({"run_id":r.run_id,"graph":r.graph,"run_instance":r.run_instance,
+        "expected_revision":r.expected_revision,"stage_id":r.stage_id,"expected_attempt":r.expected_attempt}))
+}
+fn gate_name(g:&str)->bool{matches!(g,"topic"|"storyline"|"render"|"final")}
+#[tauri::command]
+pub async fn local_review_details(window:WebviewWindow,state:State<'_,Bridge>,request:ReviewRequest)->Result<Value,String>{
+    local_workspace_window::require_visible(&window).map_err(str::to_owned)?;
+    let args=review_args(request)?;
+    let bridge=state.inner().clone();let app=window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move||mutate(&bridge,&app,"review_details",args)).await.map_err(|_|ERROR.to_owned())?
+}
+#[tauri::command]
+pub async fn local_approve_gate(window:WebviewWindow,state:State<'_,Bridge>,request:GateRequest)->Result<Value,String>{
+    local_workspace_window::require_visible(&window).map_err(str::to_owned)?;
+    if !request.confirmed||!gate_name(&request.gate)||!hex_exact(&request.review_sha,64){
+        return Err("Explicit review of the exact gate is required.".to_owned());
+    }
+    let mut args=review_args(ReviewRequest{run_id:request.run_id,graph:request.graph,run_instance:request.run_instance,
+        expected_revision:request.expected_revision,stage_id:request.stage_id,expected_attempt:request.expected_attempt})?;
+    args["gate"]=json!(request.gate);args["review_sha"]=json!(request.review_sha);args["confirmed"]=json!(true);
+    let bridge=state.inner().clone();let app=window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move||mutate(&bridge,&app,"approve_gate",args)).await.map_err(|_|ERROR.to_owned())?
+}
+#[tauri::command]
+pub async fn local_review_stage(window:WebviewWindow,state:State<'_,Bridge>,request:StageReviewRequest)->Result<Value,String>{
+    local_workspace_window::require_visible(&window).map_err(str::to_owned)?;
+    let distinct:std::collections::BTreeSet<_>=request.confirmed_gates.iter().collect();
+    if !request.confirmed||!matches!(request.decision.as_str(),"approve"|"reject")||!hex_exact(&request.review_sha,64)
+        ||request.confirmed_gates.len()>4||distinct.len()!=request.confirmed_gates.len()
+        ||request.confirmed_gates.iter().any(|g|!gate_name(g))
+        ||(request.decision=="reject"&&!request.confirmed_gates.is_empty()){
+        return Err("Explicit review of the exact stage is required.".to_owned());
+    }
+    let mut args=review_args(ReviewRequest{run_id:request.run_id,graph:request.graph,run_instance:request.run_instance,
+        expected_revision:request.expected_revision,stage_id:request.stage_id,expected_attempt:request.expected_attempt})?;
+    args["decision"]=json!(request.decision);args["review_sha"]=json!(request.review_sha);
+    args["confirmed_gates"]=json!(request.confirmed_gates);args["confirmed"]=json!(true);
+    let bridge=state.inner().clone();let app=window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move||mutate(&bridge,&app,"review_stage",args)).await.map_err(|_|ERROR.to_owned())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +326,9 @@ mod tests {
     #[test] fn local_ids_and_graphs_are_closed() {
         assert!(valid_id("local-test"));assert!(!valid_id("test"));assert!(!valid_id("local-../test"));
         assert!(graph("short-v7"));assert!(!graph("server"));
+        assert!(stage_in_graph("short-v7","01-reference"));assert!(!stage_in_graph("short-v7","04-assembly"));
+        assert!(gate_name("storyline"));assert!(!gate_name("admin"));
+        assert!(hex_exact(&"a".repeat(32),32));assert!(!hex_exact(&"A".repeat(32),32));
     }
 }
 
@@ -239,7 +340,7 @@ pub async fn native_server_runs(window:WebviewWindow,state:State<'_,Bridge>)->Re
         let mut inner=bridge.inner.lock().map_err(|_|ERROR.to_owned())?;
         let auth=inner.auth.as_mut().ok_or_else(||ERROR.to_owned())?;
         // This is the one fixed native server metadata endpoint, not a proxy.
-        let runs=match auth.get_server_runs(){Ok(runs)=>runs,Err(error)=>{bridge.mcp.cancel();return Err(error.to_string());}};
+        let runs=match auth.get_server_runs(){Ok(runs)=>runs,Err(error)=>{bridge.cancel_mcp();return Err(error.to_string());}};
         serde_json::to_value(runs).map_err(|_|ERROR.to_owned())
     }).await.map_err(|_|ERROR.to_owned())?
 }
@@ -344,5 +445,105 @@ impl Bridge {
         let value=serde_json::to_value(p).map_err(|_|ReadError::Unavailable)?;
         let (operation,args)=op.runtime_call();
         local_runtime_process::call(app,&value,operation,args).map_err(|_|ReadError::Unavailable)
+    }
+}
+
+#[tauri::command]
+pub async fn native_session_resume(window:WebviewWindow,state:State<'_,Bridge>)->Result<Value,String>{
+    local_workspace_window::require_visible(&window).map_err(str::to_owned)?;
+    let bridge=state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        bridge.cancel_mcp();
+        let mut inner=bridge.inner.lock().map_err(|_|ERROR.to_owned())?;
+        bridge.cancel_mcp();
+        let auth=inner.auth.as_mut().ok_or_else(||ERROR.to_owned())?;
+        let saved=auth.restore_session().map_err(|e|e.to_string())?;
+        Ok(json!({"resumed":saved.is_some()}))
+    }).await.map_err(|_|ERROR.to_owned())?
+}
+#[tauri::command]
+pub async fn native_session_remember(window:WebviewWindow,state:State<'_,Bridge>)->Result<Value,String>{
+    local_workspace_window::require_visible(&window).map_err(str::to_owned)?;
+    let bridge=state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        let mut inner=bridge.inner.lock().map_err(|_|ERROR.to_owned())?;
+        inner.auth.as_mut().ok_or_else(||ERROR.to_owned())?.remember_current_session().map_err(|e|e.to_string())?;
+        Ok(json!({"remembered":true}))
+    }).await.map_err(|_|ERROR.to_owned())?
+}
+#[tauri::command]
+pub async fn native_session_forget(window:WebviewWindow,state:State<'_,Bridge>)->Result<Value,String>{
+    local_workspace_window::require_visible(&window).map_err(str::to_owned)?;
+    let bridge=state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move||{
+        let mut inner=bridge.inner.lock().map_err(|_|ERROR.to_owned())?;
+        bridge.cancel_mcp();
+        inner.auth.as_mut().ok_or_else(||ERROR.to_owned())?.forget_saved_session().map_err(|e|e.to_string())?;
+        Ok(json!({"forgotten":true}))
+    }).await.map_err(|_|ERROR.to_owned())?
+}
+
+impl Bridge {
+    pub(crate) fn cancel_mcp(&self){self.mcp.cancel();self.agent_mcp.cancel();}
+
+    #[cfg(target_os="linux")]
+    pub(crate) fn prepare_agent_scope(&self,app:&AppHandle,selection:crate::local_agent_grant::AgentSelection)->Result<Value,String>{
+        if !selection.valid_shape(){return Err(ERROR.into())}
+        let mut inner=self.inner.lock().map_err(|_|ERROR.to_owned())?;
+        let auth=inner.auth.as_mut().ok_or_else(||ERROR.to_owned())?;
+        let p=auth.verify_principal().map_err(|_|ERROR.to_owned())?;
+        if p.access!="full"||p.agent_id.is_some(){return Err(ERROR.into())}
+        let encoded=serde_json::to_value(&p).map_err(|_|ERROR.to_owned())?;
+        if !local_runtime_process::agent_runtime_available(app,&encoded){return Err(ERROR.into())}
+        let status=local_runtime_process::call(app,&encoded,"status",json!({"run_id":selection.run_id})).map_err(str::to_owned)?;
+        let current=auth.verify_principal().map_err(|_|ERROR.to_owned())?;
+        if serde_json::to_value(&current).ok().as_ref()!=Some(&encoded){return Err(ERROR.into())}
+        self.agent_mcp.prepare(selection,&current,&status).map_err(str::to_owned)
+    }
+
+    #[cfg(target_os="linux")]
+    pub(crate) fn confirm_agent_scope(&self,app:&AppHandle,id:&str)->Result<crate::local_agent_grant::ConfirmedAgentGrant,String>{
+        let selection=self.agent_mcp.prepared_selection(id).map_err(str::to_owned)?;
+        let mut inner=self.inner.lock().map_err(|_|ERROR.to_owned())?;
+        let auth=inner.auth.as_mut().ok_or_else(||ERROR.to_owned())?;
+        let p=auth.verify_principal().map_err(|_|ERROR.to_owned())?;
+        let encoded=serde_json::to_value(&p).map_err(|_|ERROR.to_owned())?;
+        if p.access!="full"||p.agent_id.is_some()||!local_runtime_process::agent_runtime_available(app,&encoded){return Err(ERROR.into())}
+        let status=local_runtime_process::call(app,&encoded,"status",json!({"run_id":selection.run_id})).map_err(str::to_owned)?;
+        let current=auth.verify_principal().map_err(|_|ERROR.to_owned())?;
+        if serde_json::to_value(&current).ok().as_ref()!=Some(&encoded){return Err(ERROR.into())}
+        self.agent_mcp.confirm(id,true,&current,&status).map_err(str::to_owned)
+    }
+
+    #[cfg(target_os="linux")]
+    pub(crate) fn verify_agent_peer(&self,app:&AppHandle,grant:&crate::local_agent_grant::ConfirmedAgentGrant)->bool{
+        let Ok(mut inner)=self.inner.lock()else{return false};
+        let Some(auth)=inner.auth.as_mut()else{return false};
+        let Ok(p)=auth.verify_principal()else{return false};
+        if !grant.matches_principal(&p){return false}
+        let Ok(encoded)=serde_json::to_value(&p)else{return false};
+        let Ok(status)=local_runtime_process::call(app,&encoded,"status",json!({"run_id":grant.selection().run_id}))else{return false};
+        let Ok(current)=auth.verify_principal()else{return false};
+        grant.verify_peer_ready(&current,&status).is_ok()
+    }
+
+    #[cfg(target_os="linux")]
+    pub(crate) fn agent_mcp_request(&self,app:&AppHandle,grant:&crate::local_agent_grant::ConfirmedAgentGrant,request:crate::desktop_mcp_agent_broker::AgentRequest)->Result<Value,crate::desktop_mcp_agent_broker::AgentError>{
+        use crate::desktop_mcp_agent_broker::{AgentRequest,AgentError};
+        let mut inner=self.inner.lock().map_err(|_|AgentError::SessionEnded)?;
+        let auth=inner.auth.as_mut().ok_or(AgentError::SessionEnded)?;
+        let p=auth.verify_principal().map_err(|_|AgentError::SessionEnded)?;
+        if !grant.matches_principal(&p){return Err(AgentError::SessionEnded)}
+        let result=match request{
+            AgentRequest::Describe=>{
+                let encoded=serde_json::to_value(&p).map_err(|_|AgentError::Unavailable)?;
+                let status=local_runtime_process::call(app,&encoded,"status",json!({"run_id":grant.selection().run_id})).map_err(|_|AgentError::Unavailable)?;
+                grant.verify_peer_ready(&p,&status).map(|_|json!(true)).map_err(|_|AgentError::SessionEnded)
+            }
+            AgentRequest::Operation{op,expected_revision}=>crate::local_agent_worker::call(app,&p,grant,&op,expected_revision).map_err(|_|AgentError::Unavailable),
+        };
+        let current=auth.verify_principal().map_err(|_|AgentError::SessionEnded)?;
+        if !grant.matches_principal(&current){return Err(AgentError::SessionEnded)}
+        result
     }
 }

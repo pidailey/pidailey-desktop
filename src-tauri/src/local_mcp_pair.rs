@@ -12,9 +12,10 @@ const ERROR:&str="Local MCP pairing is unavailable.";
 pub struct PairState{inner:Arc<Mutex<Option<Pair>>>}
 struct Pair{
     id:String, phase:&'static str, socket:String, deadline:Instant,
-    peer:Option<Value>, decision:Option<bool>, cancel:Arc<AtomicBool>,
+    peer:Option<Value>, decision:Option<bool>, cancel:Arc<AtomicBool>, worker_live:bool,
 }
 impl PairState{
+    pub(crate) fn busy(&self)->bool{self.inner.lock().map(|s|s.as_ref().is_some_and(|p|p.worker_live)).unwrap_or(true)}
     pub fn cancel(&self){
         if let Ok(mut state)=self.inner.lock(){
             if let Some(pair)=state.as_mut(){pair.cancel.store(true,Ordering::Release);pair.phase="ended";pair.peer=None;pair.decision=None;}
@@ -30,7 +31,7 @@ impl PairState{
             "peer":p.peer,"decisionPending":p.decision.is_some(),"expiresIn":p.deadline.saturating_duration_since(Instant::now()).as_secs().saturating_add(1)}))
     }
     fn end_if(&self,id:&str){if let Ok(mut state)=self.inner.lock(){
-        if let Some(p)=state.as_mut().filter(|p|p.id==id){p.cancel.store(true,Ordering::Release);p.phase="ended";p.peer=None;p.decision=None;}
+        if let Some(p)=state.as_mut().filter(|p|p.id==id){p.cancel.store(true,Ordering::Release);p.phase="ended";p.peer=None;p.decision=None;p.worker_live=false;}
     }}
 }
 #[tauri::command]
@@ -44,10 +45,12 @@ pub async fn native_mcp_start(window:WebviewWindow,state:State<'_,Bridge>)->Resu
         tauri::async_runtime::spawn_blocking(move||{
             use crate::desktop_mcp_external::PendingExternal;
             use crate::desktop_mcp_broker::ReadError;
+            let _exclusive=bridge.mcp_mode.lock().map_err(|_|ERROR.to_owned())?;
+            if bridge.agent_mcp.busy(){return Err(ERROR.to_owned());}
             let expected=bridge.fresh_mcp_identity().map_err(|_|ERROR.to_owned())?;
             let pair_state=bridge.mcp.clone();
             let mut state=pair_state.inner.lock().map_err(|_|ERROR.to_owned())?;
-            if state.as_ref().is_some_and(|p|p.phase!="ended"&&!p.cancel.load(Ordering::Acquire)&&Instant::now()<p.deadline){
+            if state.as_ref().is_some_and(|p|p.worker_live){
                 drop(state); return pair_state.snapshot();
             }
             if let Some(old)=state.as_ref(){old.cancel.store(true,Ordering::Release);}
@@ -58,8 +61,15 @@ pub async fn native_mcp_start(window:WebviewWindow,state:State<'_,Bridge>)->Resu
             let id:String=random.iter().map(|b|format!("{b:02x}")).collect();
             let cancel=Arc::new(AtomicBool::new(false));
             *state=Some(Pair{id:id.clone(),phase:"waiting",socket,deadline:Instant::now()+Duration::from_secs(90),
-                peer:None,decision:None,cancel:cancel.clone()});
+                peer:None,decision:None,cancel:cancel.clone(),worker_live:true});
             drop(state);
+            // Recheck outside the pair-state lock: sign-out may have raced
+            // with listener setup. Never reacquire auth while holding pair.
+            if local_workspace_window::require_visible(&window.clone()).is_err()
+                || bridge.fresh_mcp_identity().ok().as_ref()!=Some(&expected)
+                || cancel.load(Ordering::Acquire){
+                pair_state.end_if(&id);return Err(ERROR.to_owned());
+            }
             let worker_state=pair_state.clone();let worker_id=id.clone();
             let end_state=pair_state.clone();let end_id=id.clone();
             let check_bridge=bridge.clone();let check_expected=expected.clone();

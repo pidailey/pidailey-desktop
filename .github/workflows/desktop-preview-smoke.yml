@@ -12,6 +12,15 @@ on:
         required: true
         type: string
 
+      launch_mode:
+        description: Installed preview launch mode
+        required: true
+        type: choice
+        options:
+          - ordinary
+          - bundled-local
+        default: bundled-local
+
 permissions:
   actions: read
   contents: read
@@ -42,10 +51,12 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool openbox x11-utils dbus-x11 iproute2
-      - name: Verify offline installed app window and Quit
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool openbox x11-utils dbus-x11 iproute2 imagemagick tesseract-ocr
+      - name: Verify offline installed app window and graceful exit
+        env:
+          LAUNCH_MODE: ${{ inputs.launch_mode }}
         shell: bash
         run: |
           mapfile -t packages < <(find "$RUNNER_TEMP/pidailey-verified-linux" -maxdepth 1 -type f -name '*.deb')
           [[ ${#packages[@]} -eq 1 ]]
-          bash scripts/linux-package-smoke.sh "${packages[0]}"
+          bash scripts/linux-package-smoke.sh "${packages[0]}" "$LAUNCH_MODE"
