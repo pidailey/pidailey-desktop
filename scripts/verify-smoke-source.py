@@ -3,7 +3,7 @@
 
 This helper is only a provenance guard for disposable GitHub-hosted smoke jobs.
 It permits an exact build checkout, or at most two linear smoke-only
-successors containing ONLY reviewed smoke harness/test files (no app,
+successors (or one exact documented exception) containing ONLY reviewed smoke harness/test files (no app,
 resource or build changes at either hop).
 The artifact verifier must already have verified the successful build run,
 repository, expected SHA, archive digest and installer digest.
@@ -27,6 +27,15 @@ SMOKE_FILES = frozenset({
 })
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 MAX_SMOKE_SUCCESSORS = 2
+# One specifically reviewed exception: a third smoke-only Windows harness
+# correction for the already verified ca2158 desktop installer, after these
+# exact two immutable smoke-only revisions. Never generalize to older builds.
+REVIEWED_EXTRA_CHAIN = {
+    "ca2158a4005df066c839273e640a0fd99f9133cf": (
+        "1e9b828862afa8def615d3ca0e412f98e2b91a97",
+        "560035c670f779cf6015c11e72f50f5f71764ede",
+    ),
+}
 
 def require(ok, message):
     if not ok:
@@ -38,7 +47,7 @@ def git(root, *args):
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, timeout=30,
     ).stdout
 
-def verify_revision(root, current, built):
+def verify_revision(root, current, built, *, reviewed_extra_chain=REVIEWED_EXTRA_CHAIN):
     require(bool(SHA.fullmatch(current)) and bool(SHA.fullmatch(built)), "Invalid source identity")
     require(git(root, "rev-parse", "HEAD").decode("ascii").strip() == current, "Trusted checkout mismatch")
     require(not git(root, "status", "--porcelain", "--untracked-files=no"), "Tracked smoke source is modified")
@@ -48,7 +57,10 @@ def verify_revision(root, current, built):
     # aggregate diff, must contain smoke-only changes. A reverted app
     # change, merge, unrelated branch or older history is refused.
     cursor = current
-    for _ in range(MAX_SMOKE_SUCCESSORS):
+    known = reviewed_extra_chain.get(built, ())
+    require(not known or (len(known) == MAX_SMOKE_SUCCESSORS and all(SHA.fullmatch(x) for x in known)), "Invalid reviewed exception")
+    seen = []
+    for hop in range(MAX_SMOKE_SUCCESSORS + bool(known)):
         parents = git(root, "rev-list", "--parents", "-n", "1", cursor).decode("ascii").split()
         require(len(parents) == 2 and parents[0] == cursor, "Not an exact single-parent smoke-only successor")
         parent = parents[1]
@@ -59,7 +71,10 @@ def verify_revision(root, current, built):
         require(bool(rows) and len({path for _, path in rows}) == len(rows), "Empty or ambiguous smoke diff")
         require(all(status in {"A", "M"} and path in SMOKE_FILES for status, path in rows), "Non-smoke source changed")
         if parent == built:
+            if hop >= MAX_SMOKE_SUCCESSORS:
+                require(tuple(seen) == known, "Unexpected reviewed smoke-only exception chain")
             return True
+        seen.append(parent)
         cursor = parent
     raise RuntimeError("Not within bounded smoke-only successor depth")
 

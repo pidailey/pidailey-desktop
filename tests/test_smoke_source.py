@@ -77,6 +77,18 @@ class ExactSmokeSource(unittest.TestCase):
             current = self.commit()
         with self.assertRaisesRegex(RuntimeError, "bounded smoke-only"):
             m.verify_revision(self.root, current, self.built)
+    def test_exact_named_third_hop_exception_only(self):
+        chain=[]
+        for i in range(3):
+            self.write("scripts/linux-package-smoke.sh", f"correction {i}\n")
+            chain.append(self.commit())
+        exact={self.built:(chain[1],chain[0])}
+        self.assertTrue(m.verify_revision(self.root, chain[2], self.built, reviewed_extra_chain=exact))
+        reversed_chain={self.built:(chain[0],chain[1])}
+        with self.assertRaisesRegex(RuntimeError, "Unexpected reviewed smoke-only"):
+            m.verify_revision(self.root, chain[2], self.built, reviewed_extra_chain=reversed_chain)
+        with self.assertRaisesRegex(RuntimeError, "bounded smoke-only"):
+            m.verify_revision(self.root, chain[2], self.built, reviewed_extra_chain={})
     def test_intermediate_reverted_app_change_denied(self):
         self.write("frontend/workflow-local.html", "intermediate application change\n")
         self.commit()

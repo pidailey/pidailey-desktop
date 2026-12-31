@@ -43,6 +43,18 @@ public static class PidaileySmokeNative {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder text,int n);
  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h,out RECT r);
  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern uint GetProcessId(IntPtr h);
+ [DllImport("kernel32.dll",SetLastError=true)] static extern uint WaitForSingleObject(IntPtr h,uint ms);
+ [DllImport("kernel32.dll",SetLastError=true)] [return: MarshalAs(UnmanagedType.Bool)] static extern bool GetExitCodeProcess(IntPtr h,out uint code);
+ public static bool MatchesProcess(IntPtr h,uint pid){return h!=IntPtr.Zero&&GetProcessId(h)==pid;}
+ public static uint WaitExit(IntPtr h,uint pid,uint ms){
+  if(!MatchesProcess(h,pid))throw new InvalidOperationException("Unexpected process handle");
+  uint wait=WaitForSingleObject(h,ms);
+  if(wait==258)throw new TimeoutException("Exact process wait timed out");
+  if(wait!=0)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  uint code;if(!GetExitCodeProcess(h,out code))throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+  return code;
+ }
  public static bool Interactive() {
   IntPtr d=OpenInputDesktop(0,false,1);
   if(d==IntPtr.Zero)return false;
@@ -89,19 +101,34 @@ function RunOwned([string]$Phase,[string]$File,[string[]]$Arguments,[int]$Timeou
     # Use new dummy profile and machine default environment; never pass CI
     # token, account data, credentials or proof through argument or env.
     $p=Start-Process -FilePath $File -ArgumentList $Arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -UseNewEnvironment -PassThru
+    # Retain the exact live .NET process handle immediately; the wrapper's
+    # ExitCode can remain null for alternate-credential children. Never
+    # reopen a PID after exit or infer success from installed files.
+    $h=$p.Handle
+    Require ([PidaileySmokeNative]::MatchesProcess($h,[uint32]$p.Id)) 'Exact process handle unavailable'
+    $p | Add-Member -NotePropertyName SmokeHandle -NotePropertyValue $h
+
     $cim=Get-CimInstance Win32_Process -Filter "ProcessId=$($p.Id)" -ErrorAction SilentlyContinue
     if ($null -ne $cim) {
         $owner=Invoke-CimMethod -InputObject $cim -MethodName GetOwnerSid
         Require ($owner.ReturnValue -eq 0 -and $owner.Sid -eq $sid) 'Expected disposable-user child process'
     } elseif ($Timeout -eq 0 -or !$p.HasExited) { throw 'Unable to verify process owner' }
     if ($Timeout -gt 0) {
-        if (!$p.WaitForExit($Timeout*1000)) { $p.Kill(); throw 'Disposable installer/uninstaller timed out' }
-        Write-Host ('Disposable phase ' + $Phase + ' returned exit code ' + $p.ExitCode)
-        if ($p.ExitCode -ne 0 -and $Phase -eq 'setup') {
+        try {
+            $exitCode=[PidaileySmokeNative]::WaitExit($p.SmokeHandle,[uint32]$p.Id,[uint32]($Timeout*1000))
+        } catch {
+            # Preserve the exact process identity; a wait/status failure
+            # remains unverified. Cleanup never kills unrelated processes.
+            if (!$p.HasExited) {$p.Kill()}
+            throw
+        }
+        $p | Add-Member -NotePropertyName SmokeExitCode -NotePropertyValue $exitCode
+        Write-Host ('Disposable phase ' + $Phase + ' returned exit code ' + $exitCode)
+        if ($exitCode -ne 0 -and $Phase -eq 'setup') {
             $profiles=@(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue)
             Write-Host ('Diagnostic: installed executable=' + (Test-Path -LiteralPath (Join-Path $installDir 'pidailey-desktop.exe') -PathType Leaf) + '; uninstaller=' + (Test-Path -LiteralPath (Join-Path $installDir 'uninstall.exe') -PathType Leaf) + '; disposable profile exists=' + ($profiles.Count -eq 1))
         }
-        Require ($p.ExitCode -eq 0) ('Disposable phase failed: ' + $Phase)
+        Require ($exitCode -eq 0) ('Disposable phase failed: ' + $Phase)
     }
     return $p
 }
@@ -161,7 +188,7 @@ try {
     $python = Join-Path $installDir 'windows-python\python.exe'
     $testCode = '"import sys,sqlite3,ctypes; assert sys.version_info[:3]==(3,13,17); assert sys.flags.isolated and sys.flags.no_site; assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,); assert ctypes.sizeof(ctypes.c_void_p)==8"'
     $runtimeTest=RunOwned 'stdlib' $python @('-I','-B','-c',$testCode) 30
-    Require ($runtimeTest.ExitCode -eq 0) 'Installed Python runtime smoke failed'
+    Require ($runtimeTest.SmokeExitCode -eq 0) 'Installed Python runtime smoke failed'
     Write-Host 'Installed exact Windows resource closure and offline embedded Python stdlib SQLite/ctypes verified'
     $profile=@(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
     Require ($profile.Count -eq 1 -and !$profile[0].Special) 'Disposable local profile not created'
@@ -181,15 +208,20 @@ try {
     $shown=$false
     for($i=0;$i -lt 6;$i++){
         $helper=Start-Process -FilePath "$PSHOME\powershell.exe" -ArgumentList @('-NoProfile','-NonInteractive','-File',"`"$checker`"",'-WindowHandle',"$window") -PassThru -WindowStyle Hidden
-        if (!$helper.WaitForExit(15000)){StopOwnedProcess $helper;throw 'Windows accessibility provider timed out; visual state unverified'}
-        if ($helper.ExitCode -eq 0){$shown=$true;break}
+        $helperHandle=$helper.Handle
+        Require ([PidaileySmokeNative]::MatchesProcess($helperHandle,[uint32]$helper.Id)) 'Exact accessibility helper handle unavailable'
+        try {$helperExit=[PidaileySmokeNative]::WaitExit($helperHandle,[uint32]$helper.Id,15000)}
+        catch {StopOwnedProcess $helper;throw 'Windows accessibility provider exit unverified'}
+        if ($helperExit -eq 0){$shown=$true;break}
         Start-Sleep -Seconds 1
     }
     Require ($shown) 'Visible signed-out bundled workspace accessibility markers unavailable; visual state not verified'
     $visible=@([PidaileySmokeNative]::Windows([uint32]$app.Id,$false))
     Require ($visible.Count -eq 1 -and $visible[0] -eq $window) 'Unexpected visible Pidailey splash or ordinary window'
     Require ([PidaileySmokeNative]::RequestClose($window,[uint32]$app.Id)) 'Normal window close failed'
-    Require ($app.WaitForExit(20000) -and $app.ExitCode -eq 0) 'Normal installed app exit did not return zero'
+    $appExit=[PidaileySmokeNative]::WaitExit($app.SmokeHandle,[uint32]$app.Id,20000)
+    Require ($appExit -eq 0) 'Normal installed app exit did not return zero'
+    Write-Host 'Installed workspace normal close returned exit code 0'
     $uninstaller=RunOwned 'uninstall' $uninstallExe @('/S') 180
     # NSIS uninstallers may return from a wrapper before the copied
     # uninstaller completes; require actual disappearance, bounded wait.
