@@ -60,6 +60,16 @@ fn open(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os="windows")]
+fn request_local_caption(app:&tauri::AppHandle){
+    let handle=app.clone();
+    let _=app.run_on_main_thread(move||{
+        if let Some(window)=handle.get_webview_window(LABEL){
+            let _=crate::windows_chrome::install_local_caption(&window);
+        }
+    });
+}
+
 fn build(app:&tauri::AppHandle, visible:bool, startup:Option<Arc<crate::startup::Startup>>)->tauri::Result<WebviewWindow>{
     let preview=startup.is_some();
     let window=WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("workflow-local.html".into()))
@@ -76,6 +86,10 @@ fn build(app:&tauri::AppHandle, visible:bool, startup:Option<Arc<crate::startup:
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .on_download(|_, _| false)
         .on_page_load(move|window,payload|{
+            #[cfg(target_os="windows")]
+            if payload.event()==PageLoadEvent::Finished && exact_page(payload.url()) {
+                request_local_caption(window.app_handle());
+            }
             if let Some(gate)=startup.as_ref() {
                 if payload.event()==PageLoadEvent::Finished && exact_page(payload.url()) {
                     gate.request();

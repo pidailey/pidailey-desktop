@@ -24,7 +24,7 @@ pip or site packages. The original python313._pth and all files are preserved.
 
 CI performs a real Windows execution smoke for Python version, isolation, no
 site import, SQLite query, and 64-bit ctypes. The integrated native process and
-installed Windows package still need real Windows execution tests. Store MSIX
+installed Windows package were verified using the prior exact hosted build and offline installed smoke (bundled resource closure and Python SQLite/ctypes). Physical device and real authentication checks remain separate. Store MSIX
 submission remains deferred; the existing independent Store workflow must
 explicitly package and verify all required Tauri resources before activation.
 

@@ -11,5 +11,4 @@ later by explicit native authentication or approved server workspace
 actions are unchanged. The fixed profile cannot turn a deep link into a
 remote window. Closing the local window or selecting Quit exits; a
 failed local startup exits with an error and no remote fallback. Regular
-launch remains unchanged. This is a preview switch, not published
-release activation or device verification.
+launch remains unchanged. The earlier exact hosted signed-out Windows and Linux startup checks passed; this switch is not stable release activation or physical-device verification.

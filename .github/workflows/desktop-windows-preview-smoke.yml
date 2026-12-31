@@ -53,3 +53,23 @@ jobs:
           $packages = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/pidailey-verified-windows" -File -Filter '*-setup.exe')
           if ($packages.Count -ne 1) { throw "Expected exactly one verified NSIS artifact" }
           & scripts/windows-installed-preview-smoke.ps1 -Installer $packages[0].FullName
+
+      - name: Create exact installed-preview proof
+        if: github.sha == inputs.expected_commit_sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+        shell: pwsh
+        run: |
+          python -B scripts/release-smoke-proof.py emit windows-x64 "$env:RUNNER_TEMP/pidailey-installed-proof/proof.json" "$env:RUNNER_TEMP/pidailey-verified-windows"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Retain exact installed-preview proof
+        if: github.sha == inputs.expected_commit_sha
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pidailey-installed-proof-windows-x64-${{ inputs.expected_commit_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pidailey-installed-proof/proof.json
+          if-no-files-found: error
+          retention-days: 14

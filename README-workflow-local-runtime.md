@@ -117,7 +117,7 @@ publication; Server and generic Server lists never show this local action.
 The normal terminal icon always invokes the existing read-only Local SDK.
 A separate **Write SDK…** action is displayed only for a verified Full-access
 Local Video workspace reporting the exact native `cliWriteAvailable: true`
-capability (currently future Linux support; Windows/macOS remain unavailable).
+capability (Linux implementation requires fresh verified Full authority, separate native GTK consent, bundled receiver and typed confirmation; Windows/macOS writable mode remains unavailable).
 A click invokes only the fixed no-argument
 `native_cli_write_request({})` command. It passes no renderer-supplied
 approval, credentials, account, permission, path or command text. The native
@@ -188,3 +188,14 @@ Linux Unix-socket configuration remains unchanged, including compatibility
 with the legacy native Linux capability projection. Production Windows MCP
 availability must remain disabled until the native target test and signed
 release companion binary pin are verified; these UI tests do not activate it.
+
+### Interrupted local database
+
+A local database interrupted while SQLite is writing may retain its rollback
+journal. If the guarded read-only open reports SQLite's recovery-required
+condition, Pidailey displays that the selected local database needs recovery.
+Local actions remain unavailable; the database and journal are preserved.
+There is no automatic recovery, writable retry, journal disposal, or change to
+server mode. A previously verified account binding must be established before
+any future repair workflow can write the selected database. The current
+release does not claim to recover or migrate an interrupted database.

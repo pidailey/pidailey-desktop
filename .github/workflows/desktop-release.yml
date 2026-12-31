@@ -12,6 +12,15 @@ on:
         required: true
         type: string
 
+      windows_smoke_run_id:
+        description: Exact successful installed Windows signed-out smoke run ID on the same build SHA
+        required: true
+        type: string
+      linux_smoke_run_id:
+        description: Exact successful installed Linux bundled-local smoke run ID on the same build SHA
+        required: true
+        type: string
+
 permissions: {}
 
 concurrency:
@@ -31,7 +40,17 @@ jobs:
       GH_PROMPT_DISABLED: '1'
       BUILD_RUN_ID: ${{ inputs.build_run_id }}
       EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+      WINDOWS_SMOKE_RUN_ID: ${{ inputs.windows_smoke_run_id }}
+      LINUX_SMOKE_RUN_ID: ${{ inputs.linux_smoke_run_id }}
     steps:
+      - name: Check out exact reviewed source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Require matching installed-preview proofs before release
+        run: |
+          python3 -B -m unittest discover -s tests -p test_release_smoke_proof.py -v
+          python3 -B scripts/release-smoke-proof.py verify "$RUNNER_TEMP/pidailey-accepted-smoke-proofs.json"
       - name: Verify exact completed build, installers, and publish prerelease
         shell: bash
         run: |
@@ -58,6 +77,12 @@ jobs:
           assert repo == "pidailey/pidailey-desktop"
           assert re.fullmatch(r"[1-9][0-9]{0,19}", run_id), "Invalid build run ID"
           assert re.fullmatch(r"[0-9a-f]{40}", sha), "Expected full lowercase Git commit SHA"
+          assert os.environ["GITHUB_SHA"] == sha, "Publish only the exact reviewed main build"
+          proof_file = Path(os.environ["RUNNER_TEMP"]) / "pidailey-accepted-smoke-proofs.json"
+          proof_bytes = proof_file.read_bytes()
+          assert 0 < len(proof_bytes) <= 16384
+          installed_proofs = json.loads(proof_bytes)
+          assert set(installed_proofs) == {"windows-x64", "linux-x64"}
 
           def gh(*args):
               return subprocess.check_output(["gh", *args], text=True)
@@ -129,6 +154,10 @@ jobs:
                   assert provenance["id"] == int(run_id)
                   assert provenance["head_sha"] == sha
                   assert re.fullmatch(r"sha256:[0-9a-f]{64}", artifact.get("digest") or ""), "Artifact digest must be present"
+                  installed = installed_proofs.get(platform)
+                  if installed:
+                      assert installed["artifact_id"] == artifact_id and installed["artifact_digest"] == artifact["digest"]
+                      assert installed["artifact_size"] == artifact["size_in_bytes"]
                   archive = root / f"{platform}.zip"
                   with archive.open("xb") as file:
                       subprocess.run(
@@ -180,6 +209,9 @@ jobs:
                       assert filename in installers and filename not in listed
                       listed[filename] = checksum
                   assert set(listed) == set(installers)
+                  if installed:
+                      assert installed["installer_name"] in listed
+                      assert installed["installer_sha256"] == listed[installed["installer_name"]], "Published installer differs from installed-smoke proof"
                   for filename, installer in installers.items():
                       assert digest(installer) == listed[filename], "Installer checksum mismatch"
                       if filename in legacy_helpers:
@@ -203,6 +235,9 @@ jobs:
                   f"Pidailey Desktop {version} preview. Built by the verified "
                   f"[desktop build run](https://github.com/{repo}/actions/runs/{run_id}) "
                   f"at commit `{sha}`. All five installers were checksum-verified.\n\n"
+                  f"Installed hosted Windows NSIS and Linux DEB signed-out bundled preview smoke proofs verified for the exact build "
+                  f"(Windows {os.environ['WINDOWS_SMOKE_RUN_ID']}, Linux {os.environ['LINUX_SMOKE_RUN_ID']}). "
+                  "Other installer variants were built and checksum-verified, not install-tested by these two proofs.\n\n"
                   "Windows x64 is unsigned (SmartScreen may warn). Both macOS installers are ad-hoc signed, "
                   "not Apple-notarized. Follow your operating system's security policy; do not disable it. "
                   "Verify the download against SHA256SUMS.txt. Native installation and live authenticated "

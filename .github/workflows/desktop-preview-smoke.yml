@@ -64,6 +64,26 @@ jobs:
           mapfile -t packages < <(find "$RUNNER_TEMP/pidailey-verified-linux" -maxdepth 1 -type f -name '*.deb')
           [[ ${#packages[@]} -eq 1 ]]
           bash scripts/linux-package-smoke.sh "${packages[0]}" "$LAUNCH_MODE"
+
+      - name: Create exact installed-preview proof
+        if: github.sha == inputs.expected_commit_sha && inputs.launch_mode == 'bundled-local'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+        shell: bash
+        run: |
+          python3 -B scripts/release-smoke-proof.py emit linux-x64 "$RUNNER_TEMP/pidailey-installed-proof/proof.json" "$RUNNER_TEMP/pidailey-verified-linux"
+      - name: Retain exact installed-preview proof
+        if: github.sha == inputs.expected_commit_sha && inputs.launch_mode == 'bundled-local'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pidailey-installed-proof-linux-x64-${{ inputs.expected_commit_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pidailey-installed-proof/proof.json
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Retain synthetic offline screenshot only on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

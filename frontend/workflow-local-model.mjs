@@ -289,7 +289,7 @@ export function normalizeState(raw) {
      ['unix_socket','windows_pipe'].includes(raw.mcpTransport)?raw.mcpTransport:null;
   const localAvailable=raw.localAvailable===true;
   const serverStatus=['online','offline','unknown'].includes(raw.serverStatus)?raw.serverStatus:'unknown';
-  const knownReasons=['Local execution is unavailable on this OS until its workspace isolation is verified.','The private local runtime or workspace is unavailable.'];
+  const knownReasons=['Local execution is unavailable on this OS until its workspace isolation is verified.','The private local runtime or workspace is unavailable.','The selected local database needs recovery after an interrupted transaction. Local actions are unavailable; existing files and the journal are preserved.'];
   const noLocal={...common,localAvailable:false,canCreate:false,cliAvailable:false,cliWriteAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,retryAvailable:false,localReason:knownReasons.includes(raw.localReason)?raw.localReason:'Local execution is not available for this session.',serverStatus,serverRuns:null,runs:[]};
   const invalidLocal={...noLocal,localReason:'The local run data could not be verified.'};
   const seen=new Set(),runs=[];

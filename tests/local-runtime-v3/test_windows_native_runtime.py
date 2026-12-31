@@ -22,6 +22,7 @@ import unittest
 from pidailey_mcp.local_runtime import DB, Principal, LocalWorkspace
 from pidailey_mcp.store import StoreError
 from pidailey_mcp import local_runtime
+from test_local_runtime import crash_fixture,runtime_fingerprints
 from pidailey_mcp.windows_local import API,native_workspace_path,workspace_exists,guard_path
 
 RESOURCE=Path(local_runtime.__file__).resolve().parents[1]
@@ -162,6 +163,22 @@ class WindowsNativeRuntime(unittest.TestCase):
         self.assertEqual(self.call("delete",delete_args)["result"],deleted["result"])
         self.assertEqual(self.call("list_runs",{})["result"]["runs"],[])
         self.assertFalse(self.call("create",args)["ok"])
+
+        # Exact Windows native process + actual rollback journal, synthetic
+        # account only. No application write or journal disposal permitted.
+        crash_args={**args,"run_id":"local-crash"}
+        self.assertTrue(self.call("create",crash_args)["ok"])
+        crash_fixture(self.root,"local-crash",self.python)
+        before=runtime_fingerprints(self.root)
+        expected={"schema":1,"ok":False,"error":"local_recovery_required"}
+        self.assertEqual(self.call("list_runs",{}),expected)
+        self.assertEqual(self.call("status",{"run_id":"local-crash"}),expected)
+        self.assertEqual(self.call("create",{**args,"run_id":"local-no-write"}),expected)
+        self.assertEqual(self.call("list_runs",{},principal=self.principal(access="read_only")),expected)
+        self.assertEqual(self.call("list_runs",{},principal=self.principal(expires_at=int(time.time())-1)),
+                         {"schema":1,"ok":False,"error":"local_unavailable"})
+        self.assertEqual(self.call("list_runs",{},direct=True),{"schema":1,"ok":False,"error":"local_unavailable"})
+        self.assertEqual(runtime_fingerprints(self.root),before)
 
 if __name__=="__main__":
     unittest.main()

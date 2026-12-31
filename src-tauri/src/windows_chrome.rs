@@ -27,6 +27,7 @@ const HEADER_SUBCLASS: usize = 0x6d00;
 const MENU_ID: u16 = 0x6d01;
 const TERMINAL_ID: u16 = 0x6d02;
 const BUTTON_SUBCLASS: usize = 0x6d03;
+const LOCAL_CAPTION_SUBCLASS: usize = 0x6d04;
 const BUTTON_HOVER_PROP: &[u16] = &[80,105,100,97,105,108,101,121,67,104,114,111,109,101,72,111,118,101,114,0];
 
 // An exact regular instance of the website's OFL font, embedded in the
@@ -471,6 +472,37 @@ unsafe fn state(hwnd:HWND)->Option<Rc<State>>{
     let mut data=0usize;
     if GetWindowSubclass(hwnd,Some(host_proc),HEADER_SUBCLASS,&mut data)==0||data==0{return None}
     let raw=data as *const State;Rc::increment_strong_count(raw);Some(Rc::from_raw(raw))
+}
+
+// Bundled local workspace retains the system-owned nonclient frame. Unlike
+// the remote host, its single WebviewWindow has no separately bounded child.
+// Never install host_proc there or change its client geometry or commands.
+unsafe extern "system" fn local_caption_proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM,id:usize,_data:usize)->LRESULT{
+    if msg==WM_NCDESTROY{
+        let _=RemoveWindowSubclass(hwnd,Some(local_caption_proc),id);
+        return DefSubclassProc(hwnd,msg,w,l);
+    }
+    let result=DefSubclassProc(hwnd,msg,w,l);
+    if matches!(msg,WM_SETTINGCHANGE|WM_THEMECHANGED|WM_SYSCOLORCHANGE|WM_DWMCOMPOSITIONCHANGED){
+        let _=paint_colors(hwnd);
+    }
+    result
+}
+// This function is invoked only on the GUI thread after the exact bundled
+// page is loaded. Unsupported color attributes leave system defaults intact.
+pub fn install_local_caption(window:&tauri::WebviewWindow)->bool{
+    if crate::local_workspace_window::require_local(window).is_err(){return false;}
+    let Ok(h)=window.hwnd()else{return false};
+    let hwnd=h.0 as HWND;
+    unsafe{
+        if hwnd.is_null(){return false;}
+        let mut composition=0;
+        if DwmIsCompositionEnabled(&mut composition)<0||composition==0{return false;}
+        let mut data=0;
+        if GetWindowSubclass(hwnd,Some(local_caption_proc),LOCAL_CAPTION_SUBCLASS,&mut data)==0
+            && SetWindowSubclass(hwnd,Some(local_caption_proc),LOCAL_CAPTION_SUBCLASS,0)==0{return false;}
+        paint_colors(hwnd)
+    }
 }
 
 // Called on the native main thread, before showing the window and before

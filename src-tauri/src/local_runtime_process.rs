@@ -4,6 +4,16 @@ use serde_json::Value;
 use tauri::AppHandle;
 
 const AGENT_ERROR: &str = "The assigned local agent operation is unavailable.";
+pub(crate) const RECOVERY_REQUIRED:&str="The selected local database needs recovery after an interrupted transaction. Local actions are unavailable; existing files and the journal are preserved.";
+
+// Accept only an exact failure envelope from the fixed *human* worker and
+// its intentional exit 1. Never trust arbitrary error text or agent claims.
+pub(crate) fn recovery_failure(envelope:&Value,code:Option<i32>,human:bool)->bool{
+    human&&code==Some(1)&&exact_keys(envelope,&["schema","ok","error"])
+        &&envelope.get("schema").and_then(Value::as_u64)==Some(1)
+        &&envelope.get("ok").and_then(Value::as_bool)==Some(false)
+        &&envelope.get("error").and_then(Value::as_str)==Some("local_recovery_required")
+}
 
 fn exact_keys(value: &Value, keys: &[&str]) -> bool {
     value.as_object().is_some_and(|m|m.len()==keys.len()&&keys.iter().all(|k|m.contains_key(*k)))
@@ -361,10 +371,15 @@ mod linux {
         };
         let written = writer.join().ok().and_then(Result::ok).is_some();
         let bytes = reader.join().ok().and_then(Result::ok).ok_or(ERROR)?;
-        if !written || !status.is_some_and(|s| s.success()) || bytes.len() as u64 > MAX_OUTPUT {
+        if !written || bytes.len() as u64 > MAX_OUTPUT {return Err(ERROR);}
+        let Some(exit)=status else{return Err(ERROR);};
+        let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
+        if !exit.success(){
+            if super::recovery_failure(&envelope,exit.code(),matches!(entry,WorkerEntry::Human)){
+                return Err(super::RECOVERY_REQUIRED);
+            }
             return Err(ERROR);
         }
-        let envelope: Value = serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
         if envelope.get("schema").and_then(Value::as_u64) != Some(1)
             || envelope.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(ERROR);
@@ -448,6 +463,19 @@ mod agent_envelope_tests{
             let mut v=p.clone();v[key]=value;assert!(!agent_principal_eligible(&v,now));
         }
         let mut v=p;v["path"]=json!("untrusted");assert!(!agent_principal_eligible(&v,now));
+    }
+    #[test]
+    fn only_exact_failed_human_worker_can_indicate_recovery(){
+        let envelope=json!({"schema":1,"ok":false,"error":"local_recovery_required"});
+        assert!(recovery_failure(&envelope,Some(1),true));
+        assert!(!recovery_failure(&envelope,Some(0),true));
+        assert!(!recovery_failure(&envelope,None,true));
+        assert!(!recovery_failure(&envelope,Some(1),false));
+        for (key,value) in [("ok",json!(true)),("schema",json!(2)),("error",json!("arbitrary path"))]{
+            let mut bad=envelope.clone();bad[key]=value;
+            assert!(!recovery_failure(&bad,Some(1),true));
+        }
+        let mut extra=envelope;extra["path"]=json!("/private");assert!(!recovery_failure(&extra,Some(1),true));
     }
     #[test]
     fn native_agent_envelope_fixed_authority_and_args(){

@@ -108,6 +108,10 @@ class Principal:
     agent_id: str | None = None
 
 
+class LocalRecoveryRequired(StoreError):
+    """A guarded selected database needs SQLite rollback; no recovery is attempted."""
+
+
 def _positive(v):
     return type(v) is int and 0 < v <= 2**53 - 1
 
@@ -360,7 +364,17 @@ class LocalWorkspace(base.Engine):
                     con.close()
         except (StoreError, KeyboardInterrupt):
             raise
-        except (OSError, sqlite3.Error, ArtifactError):
+        except sqlite3.Error as exc:
+            # SQLITE_READONLY_ROLLBACK is SQLite's precise extended error for
+            # a readonly connection encountering a hot rollback journal.
+            # Do NOT retry rw, delete the journal, ignore it, or infer binding.
+            # The native-selected path was guarded above, but DB ownership
+            # remains unproved until SQLite can safely expose its binding.
+            if not write and getattr(exc,"sqlite_errorcode",None)==getattr(sqlite3,"SQLITE_READONLY_ROLLBACK",776):
+                self._current()
+                raise LocalRecoveryRequired("selected local database requires recovery") from None
+            raise StoreError("local record conflict or workspace unavailable") from None
+        except (OSError, ArtifactError):
             raise StoreError("local record conflict or workspace unavailable") from None
 
     def _run(self, c, rid):

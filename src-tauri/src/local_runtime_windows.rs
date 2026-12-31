@@ -135,8 +135,15 @@ fn invoke_fixed(python:&Path,resource:&Path,entry:WorkerEntry,input:Value,timeou
     }};
     let wrote=writer.join().ok().and_then(Result::ok).is_some();
     let raw=reader.join().ok().and_then(Result::ok).ok_or(ERROR)?;
-    if !wrote||!status.is_some_and(|s|s.success())||raw.len() as u64>MAX_OUTPUT{return Err(ERROR);}
+    if !wrote||raw.len() as u64>MAX_OUTPUT{return Err(ERROR);}
+    let Some(exit)=status else{return Err(ERROR);};
     let envelope:Value=serde_json::from_slice(&raw).map_err(|_|ERROR)?;
+    if !exit.success(){
+        if crate::local_runtime_process::recovery_failure(&envelope,exit.code(),matches!(entry,WorkerEntry::Human)){
+            return Err(crate::local_runtime_process::RECOVERY_REQUIRED);
+        }
+        return Err(ERROR);
+    }
     if envelope.get("schema").and_then(Value::as_u64)!=Some(1)||envelope.get("ok").and_then(Value::as_bool)!=Some(true){return Err(ERROR);}
     envelope.get("result").cloned().ok_or(ERROR)
 }

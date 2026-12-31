@@ -284,3 +284,17 @@ test('superseded local panel actions cannot reverse a newer native choice', () =
   assert.match(panel, /if !state\.latest\(intent\) \{ return \}/);
   assert.match(main, /desktop_panel::invalidate_pending\(handle\)/);
 });
+
+test('bundled Windows caption only adjusts compositor colors and preserves the native frame', () => {
+  const chrome = read('src-tauri/src/windows_chrome.rs');
+  const local = read('src-tauri/src/local_workspace_window.rs');
+  const callback = chrome.slice(chrome.indexOf('unsafe extern "system" fn local_caption_proc'), chrome.indexOf('// Called on the native main thread, before showing'));
+  assert.match(callback, /WM_NCDESTROY[\s\S]*RemoveWindowSubclass[\s\S]*DefSubclassProc/);
+  assert.match(callback, /WM_SETTINGCHANGE\|WM_THEMECHANGED\|WM_SYSCOLORCHANGE\|WM_DWMCOMPOSITIONCHANGED/);
+  assert.match(callback, /require_local\(window\)\.is_err\(\)/);
+  assert.match(callback, /GetWindowSubclass[\s\S]*SetWindowSubclass/);
+  assert.match(callback, /paint_colors\(hwnd\)/);
+  assert.doesNotMatch(callback, /WM_NCCALCSIZE|WM_NCHITTEST|WM_PAINT|WM_COMMAND|SetWindowLongPtrW|DwmExtendFrameIntoClientArea|open_sdk_terminal|request_small_corners/);
+  assert.match(local, /fn request_local_caption[\s\S]*run_on_main_thread[\s\S]*get_webview_window\(LABEL\)[\s\S]*install_local_caption\(&window\)/);
+  assert.match(local, /PageLoadEvent::Finished && exact_page\(payload.url\(\)\)[\s\S]*request_local_caption\(window.app_handle\(\)\)/);
+});

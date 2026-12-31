@@ -1,6 +1,6 @@
 # Windows local MCP: production-capable future source, activation closed
 
-This isolated overlay combines the reviewed local transport, prior exact Unix socket recovery and cancellation fences, native scope/peer approvals and Windows companion candidate. No frozen main, build, deployment or publication was touched. Runtime eligibility and renderer transport handling are separate coordinated overlays. All existing fixed native MCP commands are reused, scoped to the exact bundled Workspace window; there are no new broad routes, credentials, filesystem tools, shell, network proxy or automatic hosted model calls.
+The bundled preview includes the reviewed local transport, Unix socket recovery and cancellation fences, native scope/peer approvals and test-only Windows companion candidate. Prior exact hosted Windows read/assigned/rejected-peer fixtures passed; release review remains false and companion pins empty. No live pairing, deployment or public activation occurred. Runtime eligibility and renderer transport handling are separate coordinated overlays. All existing fixed native MCP commands are reused, scoped to the exact bundled Workspace window; there are no new broad routes, credentials, filesystem tools, shell, network proxy or automatic hosted model calls.
 
 ## Native/companion contract
 

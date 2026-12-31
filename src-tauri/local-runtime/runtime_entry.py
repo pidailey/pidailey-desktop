@@ -17,12 +17,13 @@ import sys
 # trusted script directory supplies imports; never the working directory.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pidailey_mcp.local_runtime import LocalWorkspace, Principal, initialize_runtime, _principal
+from pidailey_mcp.local_runtime import LocalWorkspace, LocalRecoveryRequired, Principal, initialize_runtime, _principal
 from pidailey_mcp.store import StoreError
 
 MAX_REQUEST = 65536
 MAX_RESPONSE = 2 * 1024 * 1024
 ERROR = {"schema": 1, "ok": False, "error": "local_unavailable"}
+RECOVERY_REQUIRED = {"schema": 1, "ok": False, "error": "local_recovery_required"}
 PRINCIPAL_KEYS = frozenset(("account_id", "account_revision", "generation", "expires_at", "access", "agent_id"))
 NATIVE_NAMES = frozenset(("pidailey", "pidailey-desktop"))
 
@@ -190,6 +191,11 @@ def main():
         result = dispatch(request)
         _emit({"schema": 1, "ok": True, "result": result})
         return 0
+    except LocalRecoveryRequired:
+        # A fixed indication only, no file names, credentials, account proof
+        # or operation authority. No writable recovery route exists.
+        _emit(RECOVERY_REQUIRED)
+        return 1
     except (StoreError, OSError, ValueError, TypeError, KeyError, RecursionError, OverflowError):
         _emit(ERROR)
         return 1

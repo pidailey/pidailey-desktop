@@ -151,6 +151,12 @@ fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
             #[cfg(target_os="linux")]
             {output["cliWriteAvailable"]=json!(full&&bridge.write_terminal.available()&&crate::sdk_handoff::bundled_local_sdk_launch_available());}
         }
+        Err(reason) if reason==local_runtime_process::RECOVERY_REQUIRED=>{
+            // No local capability enabled, no automatic Server fallback and
+            // no journal deletion/write. Cancel any outstanding local grants.
+            bridge.cancel_mcp();
+            output["localReason"]=json!(local_runtime_process::RECOVERY_REQUIRED);
+        }
         _=>{output["localReason"]=json!("The private local runtime or workspace is unavailable.");}
     }
     let Some(remaining)=auth.fresh_for_seconds() else {bridge.cancel_mcp();let mut view=empty("Refresh to verify your session.");view["sessionRecoveryPending"]=json!(auth.session_recovery_pending());return Ok(view);};

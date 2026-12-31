@@ -1,6 +1,7 @@
 from __future__ import annotations
 import concurrent.futures
 import dataclasses
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ import threading
 import time
 import unittest
 
-from pidailey_mcp.local_runtime import DB, Principal, LocalWorkspace, initialize_runtime
+from pidailey_mcp.local_runtime import DB, Principal, LocalWorkspace, LocalRecoveryRequired, initialize_runtime
 from pidailey_mcp.store import StoreError
 from pidailey_mcp.workflow_engine import initialize_engine
 
@@ -27,6 +28,31 @@ ENTRY = (Path(__file__).resolve().parents[2] / "src-tauri/local-runtime/runtime_
 
 def principal(account=ACCOUNT_A, **changes):
     return dataclasses.replace(Principal(account, 1, 1, int(time.time())+3600, "full"), **changes)
+
+def crash_fixture(root,rid,python=sys.executable):
+    """Create an actual hot journal only in the caller's disposable fixture."""
+    script="""import os,sqlite3,sys
+d=sqlite3.connect(sys.argv[1],isolation_level=None)
+d.execute('PRAGMA cache_size=1')
+d.execute('PRAGMA cache_spill=1')
+d.execute('BEGIN IMMEDIATE')
+for i in range(200):
+    d.execute("INSERT INTO events(run_id,stage_id,attempt,kind) VALUES(?,'01-autoclip',1,?)",(sys.argv[2],'crash-fixture-'+str(i)+'x'*1000))
+d.execute("UPDATE runs SET revision=revision+1 WHERE id=?",(sys.argv[2],))
+os._exit(43)
+"""
+    result=subprocess.run([str(python),"-I","-B","-c",script,str(root/DB),rid],timeout=30)
+    if result.returncode!=43:
+        raise AssertionError("synthetic crash helper failed")
+    journal=root/(DB+"-journal")
+    if not journal.is_file() or journal.stat().st_size<=512:
+        raise AssertionError("actual hot journal absent")
+    return journal
+
+
+def runtime_fingerprints(root):
+    return tuple(hashlib.sha256((root/name).read_bytes()).hexdigest() for name in (DB,DB+"-journal"))
+
 
 @unittest.skipUnless(os.name == "posix", "private POSIX runtime only")
 class LocalLifecycle(unittest.TestCase):
@@ -49,6 +75,22 @@ class LocalLifecycle(unittest.TestCase):
     def delete(self, run, engine=None):
         e = self.e if engine is None else engine
         return e.delete(run["run_id"],run["graph"],run["run_instance"],run["revision"])
+
+    def test_hot_journal_readonly_indication_preserves_interrupted_database(self):
+        self.create(rid="local-crash")
+        crash_fixture(self.root,"local-crash")
+        before=runtime_fingerprints(self.root)
+        with self.assertRaises(LocalRecoveryRequired):
+            LocalWorkspace(self.root,self.provider)
+        with self.assertRaises(LocalRecoveryRequired):
+            self.e.status("local-crash")
+        self.assertEqual(runtime_fingerprints(self.root),before)
+        # Fixture alone performs standard SQLite recovery to verify the
+        # interrupted revision was never committed. No app recovery route.
+        c=sqlite3.connect((self.root/DB).as_uri()+"?mode=rw",uri=True)
+        try:self.assertEqual(c.execute("SELECT revision FROM runs WHERE id='local-crash'").fetchone()[0],1)
+        finally:c.close()
+        self.assertEqual(LocalWorkspace(self.root,self.provider).status("local-crash")["revision"],1)
 
     def test_real_create_list_status_delete_receipt(self):
         run = self.create()
@@ -287,6 +329,23 @@ int main(int argc,char **argv) {
             self.assertFalse(call("list_runs",{},raw=b"x" * 65537)[1]["ok"])
             self.assertFalse(call("list_runs",{},raw=b'{"schema":1,"schema":1}')[1]["ok"])
             self.assertFalse(call("initialize",{},actor=principal(ACCOUNT_B))[1]["ok"])
+
+            # Real process crash after SQLite spills pages; native worker
+            # returns only the fixed indication, retaining DB+journal bytes.
+            crash_args={**args,"run_id":"local-crash"}
+            self.assertTrue(call("create",crash_args)[1]["ok"])
+            crash_fixture(root,"local-crash")
+            before=runtime_fingerprints(root)
+            expected={"schema":1,"ok":False,"error":"local_recovery_required"}
+            self.assertEqual(call("list_runs",{}),(1,expected))
+            self.assertEqual(call("status",{"run_id":"local-crash"}),(1,expected))
+            self.assertEqual(call("create",{**args,"run_id":"local-no-write"}),(1,expected))
+            self.assertEqual(call("list_runs",{},actor=principal(access="read_only")),(1,expected))
+            self.assertEqual(call("list_runs",{},actor=principal(expires_at=int(time.time())-1)),
+                             (1,{"schema":1,"ok":False,"error":"local_unavailable"}))
+            self.assertEqual(call("list_runs",{},command=[sys.executable,"-I",str(ENTRY)]),
+                             (1,{"schema":1,"ok":False,"error":"local_unavailable"}))
+            self.assertEqual(runtime_fingerprints(root),before)
 
 if __name__=="__main__":
     unittest.main()

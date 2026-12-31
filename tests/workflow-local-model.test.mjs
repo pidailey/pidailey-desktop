@@ -48,6 +48,14 @@ test('signed out, disconnected, stale and malformed account states drop run data
  const disabled=normalizeState({...signed,localAvailable:false});
  assert.equal(disabled.authenticated,true);assert.equal(disabled.localAvailable,false);assert.equal(disabled.canCreate,false);assert.deepEqual(disabled.runs,[]);
 });
+test('exact interrupted-local database indication disables every Local capability and preserves Server availability',()=>{
+ const reason='The selected local database needs recovery after an interrupted transaction. Local actions are unavailable; existing files and the journal are preserved.';
+ const state=normalizeState({...signed,localAvailable:false,localReason:reason,serverLifecycleAvailable:true,cliAvailable:true,cliWriteAvailable:true,mcpAvailable:true,agentMcpAvailable:true,retryAvailable:true});
+ assert.equal(state.authenticated,true);assert.equal(state.localReason,reason);
+ for(const key of ['localAvailable','canCreate','cliAvailable','cliWriteAvailable','mcpAvailable','agentMcpAvailable','retryAvailable'])assert.equal(state[key],false);
+ assert.equal(state.serverLifecycleAvailable,true);assert.deepEqual(state.runs,[]);
+ assert.notEqual(normalizeState({...signed,localAvailable:false,localReason:'/private/raw/error'}).localReason,'/private/raw/error');
+});
 test('only exact native booleans authorize create/delete controls and stale delete IDs are withheld',()=>{
  const a=normalizeState(signed);assert.equal(a.canCreate,true);assert.equal(a.sessionGeneration,7);
  assert.deepEqual(buildDeleteRequest(a.runs[0]),{runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:1});

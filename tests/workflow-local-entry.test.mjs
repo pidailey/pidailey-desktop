@@ -35,6 +35,29 @@ function createDocument(){
 }
 const base={authenticated:true,workspaceAccess:true,account:{displayName:'Fixture owner',role:'Full access',status:'approved'},sessionGeneration:1,freshForSeconds:60,localAvailable:true,canCreate:true,cliAvailable:true,serverStatus:'online',runs:[]};
 const turn=()=>new Promise(resolve=>setImmediate(resolve));
+test('interrupted database stays Local, disables actions and never implicitly queries Server',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const reason='The selected local database needs recovery after an interrupted transaction. Local actions are unavailable; existing files and the journal are preserved.';
+ const state={...base,localAvailable:false,localReason:reason,serverLifecycleAvailable:true,cliAvailable:true,cliWriteAvailable:true,mcpAvailable:true,agentMcpAvailable:true,retryAvailable:true};
+ const calls=[];
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+    calls.push([command,structuredClone(args)]);
+    if(command==='local_workspace_state')return structuredClone(state);
+    if(command==='native_server_runs')return {schema:1,mode:'server',pipeline:'video',runs:[],freshness:{observed_at:null,stale:true}};
+    throw Error('unexpected action');
+ }};
+ try{
+    await import('../frontend/workflow-local.mjs?local-recovery-indication');
+    await turn();await turn();
+    assert.equal(ids['mode-local'].attrs['aria-pressed'],'true');
+    assert.equal(ids['workspace-notice'].textContent,reason);
+    assert.equal(ids['create-run'].disabled,true);assert.equal(ids['runs-section'].hidden,true);
+    for(const key of ['native-cli','native-cli-write','mcp-open','agent-mcp-open'])assert.equal(ids[key].hidden,true);
+    assert.equal(calls.filter(([name])=>name==='native_server_runs').length,0);
+    await ids['mode-server'].emit('click');await turn();
+    assert.equal(calls.filter(([name])=>name==='native_server_runs').length,1);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
 test('shipped desktop entry never auto-falls back, creates via exact command and shows read-only server projection',async()=>{
  const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
  let state=structuredClone(base);state.serverRuns={schema:1,mode:'server',pipeline:'video',runs:[],freshness:{observed_at:null,stale:true}};const calls=[];
