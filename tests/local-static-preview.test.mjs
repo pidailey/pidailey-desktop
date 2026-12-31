@@ -31,3 +31,13 @@ test('existing startup still points to remote service, no native local bridge ac
  assert.doesNotMatch(main+idle,/workflow-desktop-manifest|workflow-desktop\/index\.html|register_uri_scheme_protocol/);
  assert.match(main,/WebviewUrl::App\("splash\.html"\.into\(\)\)/);
 });
+
+test('checkout preserves byte-pinned preview assets and Rust table is test-only',()=>{
+ const attrs=readFileSync(new URL('../.gitattributes',import.meta.url),'utf8');
+ assert.match(attrs,/^src-tauri\/local-workflow-static\/\*\* -text$/m);
+ assert.match(attrs,/^src-tauri\/src\/local_workflow_static\.rs -text$/m);
+ const main=readFileSync(new URL('../src-tauri/src/main.rs',import.meta.url),'utf8');
+ assert.match(main,/#\[cfg\(test\)\]\r?\nmod local_workflow_static;/);
+ assert.equal((main.match(/mod local_workflow_static;/g)||[]).length,1);
+ assert.doesNotMatch(main,/local_workflow_static::|register_uri_scheme_protocol/);
+});

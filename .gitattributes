@@ -1,0 +1,4 @@
+# Reviewed content-addressed local preview assets: preserve exact bytes across checkouts.
+src-tauri/local-workflow-static/** -text
+# Generated inert table is byte-verified against the reviewed manifest.
+src-tauri/src/local_workflow_static.rs -text

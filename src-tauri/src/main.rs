@@ -20,9 +20,16 @@ mod titlebar_layout;
 #[cfg(target_os = "windows")]
 mod windows_chrome;
 mod notifications;
+#[cfg(test)]
+mod local_workspace_fixtures;
+#[cfg(test)]
+mod native_read_contract_fixture;
 mod shell_policy;
 mod startup;
 mod updates;
+// Compile the local static preview table in tests only. No runtime registration.
+#[cfg(test)]
+mod local_workflow_static;
 
 use shell_policy::{external_destination, startup_url, Service};
 use main_window::MainWindow;
