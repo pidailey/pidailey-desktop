@@ -1,0 +1,21 @@
+{
+  "identifier": "local-workspace",
+  "description": "Only the packaged local workspace can call the fixed typed native operations.",
+  "local": true,
+  "webviews": [
+    "local-workspace"
+  ],
+  "permissions": [
+    "allow-local-workspace-state",
+    "allow-native-login",
+    "allow-native-logout",
+    "allow-local-create-run",
+    "allow-local-delete-run",
+    "allow-native-server-runs",
+    "allow-native-cli",
+    "allow-native-mcp-start",
+    "allow-native-mcp-status",
+    "allow-native-mcp-decide",
+    "allow-native-mcp-cancel"
+  ]
+}

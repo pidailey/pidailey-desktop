@@ -47,3 +47,26 @@ A future trusted native updater must derive only the fixed HTTPS GitHub reposito
 Run `python -m unittest discover -s tests -p test_native_update.py` (OpenSSL 3 required). Tests use only ephemeral synthetic keys/artifacts and delete them after verification. The optional manual verifier workflow does not publish anything. Windows OS signature positive test, actual native auto-update, Store update and certificate enrollment remain unverified pending real trusted release and user approval.
 
 References: [Tauri updater security](https://v2.tauri.app/plugin/updater/), [Microsoft Store and code signing](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options), [Microsoft Store MSIX signing](https://learn.microsoft.com/en-us/windows/apps/publish/faq/get-started-with-the-microsoft-store).
+
+## In-app status and recovery
+
+The desktop Settings and About panels now read a compile-time copy of the exact
+trust policy. The strict parser requires all four fields, rejects duplicate or
+unknown fields, malformed pins, and unsupported schemas. A Windows process
+also checks whether it has package identity using the documented
+`GetCurrentPackageFullName` API; only the result category is displayed, not
+the package identity. Windows package identity is not proof of Microsoft
+Store provenance. Missing trust, invalid policy, unknown distribution, and
+even valid declared pins do not enable installation: this build has no native
+installer backend. The UI distinguishes the binary update channel from live
+website refresh, offers only the existing fixed public release information
+link, and gives recovery guidance without deleting, downgrading or installing
+anything. Neither opening the panel nor evaluating its status contacts a
+server, reads environment credentials, starts commands or accesses the user
+workspace.
+
+The actual Tauri signed updater integration remains a future release gate:
+provision independently verified trusted public signing material, choose
+the official updater/distribution mapping, review platform installer signing,
+then test on actual target devices. Do not add a fabricated key or enable an
+unsigned or unverified installer merely to make the panel say enabled.

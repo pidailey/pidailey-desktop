@@ -143,7 +143,7 @@ test('offline HTML has only fixed local stylesheet and brand asset; no script, i
   assert(!all.some(n=>n.tag==='meta'&&get(n,'http-equiv')?.toLowerCase()==='refresh'));
   assert.match(config.app.security.csp,/default-src 'none'/);
   assert.match(config.app.security.csp,/font-src 'self'/);
-  assert.doesNotMatch(config.app.security.csp,/https?:|unsafe-inline|unsafe-eval/);
+  assert.doesNotMatch(config.app.security.csp.replace("http://ipc.localhost",""),/https?:|unsafe-inline|unsafe-eval/);
 });
 
 test('bundled Google Sans and OFL remain exact; CSS uses no network or imported assets',()=>{

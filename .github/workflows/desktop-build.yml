@@ -87,9 +87,44 @@ jobs:
       - name: Validate desktop package and configuration
         run: npm test
 
+      - name: Verify packaged local workspace lifecycle
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src-tauri/local-runtime" python3 -m unittest discover -s tests/local-runtime-v3 -v
+
+      - name: Stage verified Windows CPython runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p "test_windows_python_package.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/prepare-windows-python.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\src-tauri\windows-python\python.exe -I -B -c "import sys,sqlite3,ctypes,ssl,hashlib; assert sys.version_info[:3] == (3,13,17); assert sys.flags.isolated and sys.flags.no_site; assert sqlite3.connect(':memory:').execute('select 1').fetchone() == (1,); assert ctypes.sizeof(ctypes.c_void_p) == 8; print('Verified Windows runtime and sqlite/ctypes')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Windows account-isolated local workspace lifecycle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PIDAILEY_DISPOSABLE_WINDOWS_RUNTIME_TEST='1'
+          $env:PIDAILEY_TEST_EMBEDDED_PYTHON=(Resolve-Path 'src-tauri/windows-python/python.exe').Path
+          $env:PYTHONPATH=(Resolve-Path 'src-tauri/local-runtime').Path
+          python -B -m unittest discover -s tests/local-runtime-v3 -p "test_windows*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Run Rust unit tests
         shell: bash
         run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target "$RUST_TARGET"
+
+      - name: Verify secure bundled Windows SDK child handoff
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PIDAILEY_TEST_WINDOWS_PYTHON=(Resolve-Path 'src-tauri/windows-python/python.exe').Path
+          cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET actual_bundled_python_child_handshake -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build native installer
         shell: bash

@@ -23,7 +23,7 @@ test('local panels use the bundled font exclusively, with self-only CSP',()=>{
   assert.match(csp,/font-src 'self';/);
   assert.match(read('frontend/desktop-settings.html'),/font-src 'self';/);
   assert.match(csp,/default-src 'none'/);
-  assert.doesNotMatch(csp,/https?:|unsafe-inline|unsafe-eval/);
+  assert.doesNotMatch(csp.replace("http://ipc.localhost",""),/https?:|unsafe-inline|unsafe-eval/);
 });
 test('Windows caption registers only a fixed embedded process font and frees it',()=>{
   const native=read('src-tauri/src/windows_chrome.rs');

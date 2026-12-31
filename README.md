@@ -100,3 +100,12 @@ Do not use the website repository's deployment workflows for this app. The dedic
 To publish a permanent public prerelease, first create the immutable lightweight version tag at the exact successful build commit using an authorized repository account. Then manually run **Publish Pidailey desktop prerelease** on the desktop project with the exact successful build run ID and its full commit SHA. It validates all four platform artifacts, installer checksums and the pre-existing tag target, then verifies all five installers and the checksum file after uploading them to a draft release. Only then is the prerelease made public. Existing version tags are never replaced; an interrupted draft remains unpublished for explicit review. No website deployment is triggered.
 
 The icon is derived from the existing Pidailey brand PNG asset in the Workflow repository, with its original mark retained.
+
+
+## Native workspace preview
+
+The native **Desktop tools → Local workspace** menu opens the bundled OLED workspace, independent of the existing remote browser preview. Browser-assisted sign-in uses the existing Workflow account and an explicit matching-code confirmation. The proposed native-auth Worker routes and additive migration are separate, disabled-by-default source; they must be reviewed and activated before live account sign-in is available.
+
+This source-only preview contains the private account-bound SQLite lifecycle, typed Local and Video Server views, scoped CLI handoff, and opt-in local MCP read-only pairing. Linux requires a verified system Python; Windows builds include the pinned official x64 embeddable Python distribution and require native ACL and direct-child tests. macOS local executor/SDK pairing remains unavailable until its equivalent verified OS integration exists. No automatic cloud fallback or destructive artifact deletion. The existing Workflow browser and Console remain usable.
+
+See [local workspace architecture](README-workflow-local-runtime.md), [Windows runtime packaging](README-windows-python-runtime.md), [Windows account isolation](README-windows-local-workspace.md), and [local MCP package](local-mcp/README.md). Native release signing, actual user login, installed target-device tests, updater trust, and app-only website cutover are not asserted by compilation alone.

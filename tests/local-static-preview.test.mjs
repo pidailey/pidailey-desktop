@@ -18,7 +18,7 @@ test('private bundled frontend remains exactly pinned and nonactivated',()=>{
  }
  assert.deepEqual(walk(bundle).sort(),[...names,'manifest.json'].sort());
  const config=JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json',import.meta.url),'utf8'));
- assert.equal(config.build.frontendDist,'../frontend');assert.deepEqual(config.bundle.resources,['local-workflow-static/']);
+ assert.equal(config.build.frontendDist,'../frontend');assert.deepEqual(config.bundle.resources,['local-workflow-static/','local-runtime/']);
  assert.ok(!readdirSync(root).some(x=>x.startsWith('workflow-desktop')))
 });
 test('startup uses actual transparent brand asset, no false percentage or loading text',()=>{
@@ -40,4 +40,13 @@ test('checkout preserves byte-pinned preview assets and Rust table is test-only'
  assert.match(main,/#\[cfg\(test\)\]\r?\nmod local_workflow_static;/);
  assert.equal((main.match(/mod local_workflow_static;/g)||[]).length,1);
  assert.doesNotMatch(main,/local_workflow_static::|register_uri_scheme_protocol/);
+});
+
+test('local runtime package matches byte-pinned resource allowlist, no caches',()=>{
+ const runtime=fileURLToPath(new URL('../src-tauri/local-runtime/',import.meta.url));
+ const manifest=readFileSync(join(runtime,'RUNTIME-SHA256SUMS'),'utf8');const expected=[];
+ for(const line of manifest.trimEnd().split('\n')){const [hash,name]=line.split('  ');assert.match(hash,/^[0-9a-f]{64}$/);assert(name&&!name.includes('..'));assert.equal(sha(readFileSync(join(runtime,name))),hash);expected.push(name);}
+ function walkRuntime(p){return readdirSync(p).flatMap(n=>{const f=join(p,n),st=lstatSync(f);assert(!st.isSymbolicLink());if(st.isDirectory())return walkRuntime(f);assert(st.isFile());return [relative(runtime,f).replaceAll('\\','/')];});}
+ assert.deepEqual(walkRuntime(runtime).sort(),[...expected,'RUNTIME-SHA256SUMS'].sort());
+ assert.match(readFileSync(new URL('../.gitattributes',import.meta.url),'utf8'),/^src-tauri\/local-runtime\/\*\* -text$/m);
 });

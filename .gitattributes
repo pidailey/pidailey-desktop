@@ -2,3 +2,9 @@
 src-tauri/local-workflow-static/** -text
 # Generated inert table is byte-verified against the reviewed manifest.
 src-tauri/src/local_workflow_static.rs -text
+
+# Runtime source bytes are verified at launch.
+src-tauri/local-runtime/** -text
+src-tauri/src/sdk_handoff_receiver.py -text
+scripts/windows-python-3.13.17.sha256 -text
+scripts/windows-python-3.13.17.sizes -text

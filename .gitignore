@@ -12,3 +12,6 @@
 /desktop-installers/
 
 /store-artifacts/
+
+# Official CPython runtime generated in Windows build CI only.
+/src-tauri/windows-python/

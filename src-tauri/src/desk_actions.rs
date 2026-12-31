@@ -3,6 +3,10 @@
 //! and the exact on-demand bundled desktop panel allowlist.
 use tauri::{AppHandle, Manager};
 
+mod native_update;
+
+pub(crate) fn update_status_text() -> String { native_update::summary() }
+
 const RELEASES: &str = "https://github.com/pidailey/pidailey-desktop/releases";
 const FEEDBACK_DRAFT: &str = "https://github.com/pidailey/pidailey-desktop/issues/new";
 
@@ -28,10 +32,11 @@ pub(crate) fn run(app: &AppHandle, action: DeskAction) -> bool {
 
 pub(crate) fn about_text() -> String {
     format!(
-        "Pidailey Desktop\nVersion {} · {} {}\nCopyright © Subhajit Maji\nTypeface: Google Sans, SIL Open Font License 1.1\n\nRelease notes and feedback open the public desktop repository in your default browser. Nothing is submitted automatically. Review your feedback before posting.",
+        "Pidailey Desktop\nVersion {} · {} {}\nCopyright © Subhajit Maji\nTypeface: Google Sans, SIL Open Font License 1.1\n\nRelease notes and feedback open the public desktop repository in your default browser. Nothing is submitted automatically. Review your feedback before posting.\n\n{}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
-        std::env::consts::ARCH
+        std::env::consts::ARCH,
+        update_status_text()
     )
 }
 

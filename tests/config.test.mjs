@@ -25,10 +25,18 @@ function filesUnder(path) {
 
 test('the packaged desktop window exposes no privileged remote capability', () => {
   assert.equal(config.app.withGlobalTauri, false);
-  assert.deepEqual(config.app.security.capabilities, []);
-  // Tauri can discover capability files automatically. The empty config array
-  // alone is insufficient if one of those files is subsequently introduced.
-  assert.equal(filesUnder(join(root, 'src-tauri/capabilities')).length, 0);
+  const commands = ['local_workspace_state','native_login','native_logout','local_create_run','local_delete_run','native_server_runs','native_cli','native_mcp_start','native_mcp_status','native_mcp_decide','native_mcp_cancel'];
+  assert.deepEqual(config.app.security.capabilities, ['local-workspace']);
+  assert.equal(filesUnder(join(root, 'src-tauri/capabilities')).length, 1);
+  const local = json('src-tauri/capabilities/local-workspace.json');
+  assert.equal(local.local,true);
+  assert.deepEqual(local.webviews,['local-workspace']);
+  assert.equal(local.windows,undefined);
+  assert.equal(local.remote,undefined);
+  assert.deepEqual(local.permissions,commands.map(x=>'allow-'+x.replaceAll('_','-')));
+  const build = read('src-tauri/build.rs');
+  assert.match(build,/AppManifest::new\(\)\.commands/);
+  assert.deepEqual([...build.matchAll(/"([a-z_]+)"/g)].map(m=>m[1]),commands);
   assert.equal(config.app.security.assetProtocol?.enable ?? false, false);
   // Installer registration only. The runtime never loads the deep-link plugin.
   assert.deepEqual(config.plugins, {'deep-link': { desktop: { schemes: ['pidailey'] } }});
@@ -38,12 +46,19 @@ test('the packaged desktop window exposes no privileged remote capability', () =
     .filter(path => path.endsWith('.rs'))
     .map(path => readFileSync(path, 'utf8'))
     .join('\n');
-  assert.doesNotMatch(sources, /\.(?:invoke_handler|initialization_script)\s*\(/);
+  assert.doesNotMatch(sources, /\.initialization_script\s*\(/);
+  assert.equal((sources.match(/\.invoke_handler\s*\(/g)??[]).length,1);
   const main = read('src-tauri/src/main.rs');
   assert.equal((sources.match(/\.plugin\s*\(/g) ?? []).length, 1);
   assert.match(main, /\.plugin\(\s*tauri_plugin_single_instance::init\s*\(/);
   assert.doesNotMatch(sources, /tauri_plugin_deep_link|DeepLinkExt|deep-link:\/\/|\.emit\s*\(\s*["'](?:single-instance|deep-link)/);
-  assert.doesNotMatch(sources, /#\[tauri::command\]/);
+  const bridge=read('src-tauri/src/local_workspace_bridge.rs')+'\n'+read('src-tauri/src/local_mcp_pair.rs');
+  assert.deepEqual([...bridge.matchAll(/#\[tauri::command\]\s*pub async fn (\w+)/g)].map(m=>m[1]),commands);
+  assert.equal((sources.match(/#\[tauri::command\]/g)??[]).length,commands.length);
+  assert.equal((bridge.match(/local_workspace_window::require_visible\(&window\)/g)??[]).length,commands.length);
+  assert.match(main,/\.invoke_handler\(tauri::generate_handler!/);
+  assert.match(read('src-tauri/src/local_workspace_window.rs'),/url\.path\(\) == PAGE/);
+  assert.match(read('src-tauri/src/local_workspace_window.rs'),/\.on_navigation\(exact_page\)/);
   assert.deepEqual([...manifest.matchAll(/^\s*(tauri-plugin-[\w-]+)\s*=/gm)].map(m => m[1]), ['tauri-plugin-single-instance']);
   assert.match(manifest, /^tauri-plugin-single-instance\s*=\s*\{\s*version\s*=\s*"=2\.5\.5",\s*default-features\s*=\s*false\s*\}$/m);
 });
@@ -76,7 +91,8 @@ test('the native window opens the original fixed live origins and denies popups'
 test('local fallback is static and has no credential forms or remote script', () => {
   assert.equal(config.build.devUrl, undefined);
   assert.equal(config.app.security.csp.split(';').map(v => v.trim()).includes("default-src 'none'"), true);
-  assert.doesNotMatch(config.app.security.csp, /unsafe-eval|unsafe-inline|https?:\/\//i);
+  assert.doesNotMatch(config.app.security.csp.replace("http://ipc.localhost",""), /unsafe-eval|unsafe-inline|https?:\/\//i);
+  assert.match(config.app.security.csp,/connect-src ipc: http:\/\/ipc\.localhost;/);
   const frontendDir = resolve(root, 'src-tauri', config.build.frontendDist);
   const page = readFileSync(join(frontendDir, 'index.html'), 'utf8');
   assert.doesNotMatch(page, /<(?:script|iframe|form|input)\b/i);

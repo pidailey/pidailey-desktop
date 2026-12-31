@@ -1,0 +1,355 @@
+// Native browser-assisted account authorization. This module owns all native
+// credential material; web content receives only sanitized presentation state.
+// Calls happen on a native blocking worker, never on the GUI event loop.
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use reqwest::{blocking::{Client, Response}, redirect::Policy, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, fmt, io::Read, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use zeroize::Zeroizing;
+
+const ORIGIN: &str = "https://workflow.pidailey.workers.dev";
+const START: &str = "/api/auth/desktop/start";
+const EXCHANGE: &str = "/api/auth/desktop/exchange";
+const SESSION: &str = "/api/auth/desktop/session";
+const LOGOUT: &str = "/api/auth/desktop/logout";
+const SERVER_RUNS: &str = "/api/desktop/server-runs";
+const MAX_RESPONSE: u64 = 8192;
+const MAX_SERVER_RUNS_RESPONSE: u64 = 256 * 1024;
+const FRESH_FOR: Duration = Duration::from_secs(60);
+const MAX_SESSION_SECONDS: u64 = 8 * 60 * 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthError { Network, Unavailable, Invalid, NotSignedIn, Busy, PendingExpired, RateLimited, RevocationUnconfirmed }
+impl fmt::Display for AuthError {
+    fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result {
+        f.write_str(match self {
+            Self::Network=>"Cannot reach Pidailey. Check the connection and try again.",
+            Self::Unavailable=>"Desktop sign-in is temporarily unavailable.",
+            Self::Invalid=>"The sign-in response is invalid. Start again.",
+            Self::NotSignedIn=>"Sign in to Pidailey.",
+            Self::Busy=>"Finish or cancel the existing sign-in first.",
+            Self::PendingExpired=>"The sign-in expired. Start again.",
+            Self::RateLimited=>"Too many sign-in attempts. Try again later.",
+            Self::RevocationUnconfirmed=>"Signed out locally. Server revocation could not be confirmed."
+        })
+    }
+}
+impl std::error::Error for AuthError {}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AccountSnapshot {
+    pub account_id:String,
+    pub email:String,
+    pub status:String,
+    pub access:String,
+    pub revision:u64,
+}
+impl AccountSnapshot {
+    fn valid(&self)->bool {
+        base64url_exact(&self.account_id,22,16)
+            && self.email.len()>3 && self.email.len()<=254 && self.email.is_ascii()
+            && self.email.contains('@') && !self.email.chars().any(char::is_control)
+            && self.revision>0 && self.revision<=9_007_199_254_740_991
+            && matches!(self.status.as_str(),"approved"|"pending")
+            && matches!(self.access.as_str(),"none"|"read_only"|"full")
+            && (self.status=="approved"||self.access=="none")
+    }
+    pub fn has_workspace_access(&self)->bool {
+        self.status=="approved" && matches!(self.access.as_str(),"read_only"|"full")
+    }
+}
+#[derive(Serialize)]
+pub struct VerifiedPrincipal {
+    pub account_id:String,
+    pub account_revision:u64,
+    pub generation:u64,
+    pub expires_at:u64,
+    pub access:String,
+    pub agent_id:Option<String>,
+}
+pub struct BrowserLogin {
+    /// Open with a trusted native action. Do not expose the URL to remote content.
+    pub approval_url:String,
+    pub pairing_code:String,
+    pub expires_in:u64,
+}
+pub enum LoginProgress { Pending, Verified(AccountSnapshot) }
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerRuns {
+    pub schema:u8,
+    pub mode:String,
+    pub pipeline:String,
+    pub runs:Vec<ServerRun>,
+    pub freshness:ServerFreshness,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerRun {
+    pub run_id:String,
+    pub graph:String,
+    pub revision:Option<u64>,
+    pub steps:Vec<ServerStep>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerStep {
+    pub id:String,
+    pub state:String,
+    pub agent:Option<String>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerFreshness {
+    pub observed_at:Option<String>,
+    pub stale:bool,
+}
+impl ServerRuns {
+    fn valid(&self)->bool{
+        if self.schema!=1||self.mode!="server"||self.pipeline!="video"||self.runs.len()>100{return false}
+        if let Some(observed)=self.freshness.observed_at.as_deref(){
+            if observed.len()>32||time::OffsetDateTime::parse(observed,&time::format_description::well_known::Rfc3339).is_err(){return false}
+        }else if !self.freshness.stale{return false}
+        let mut ids=HashSet::new();
+        self.runs.iter().all(|run|{
+            let ids_expected:&[&str]=match run.graph.as_str(){
+                "short-v7"|"video-v8-reference"=>&["01-reference","02-voiceover","03-production","04-upload"],
+                "video-v8-topic"=>&["01-research","02-storyboard","03-voiceover","04-assembly","05-render","06-upload"],
+                "clip-v9"=>&["01-autoclip","02-upload"],
+                _=>return false,
+            };
+            !run.run_id.is_empty()&&run.run_id.len()<=100&&run.run_id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-')
+                &&ids.insert(run.run_id.as_str())
+                &&run.revision.is_none_or(|v|v>0&&v<=9_007_199_254_740_991)
+                &&run.steps.len()==ids_expected.len()
+                &&run.steps.iter().zip(ids_expected).all(|(step,id)|step.id==*id
+                    &&matches!(step.state.as_str(),"pending"|"claimed"|"done"|"blocked")
+                    &&step.agent.as_deref().is_none_or(|a|matches!(a,"Gemini"|"ChatGPT"|"Claude"|"Muse")))
+        })
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartReply { attempt:String, expires_in:u64 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExchangeReply { token:String, account:AccountSnapshot, expires_in:u64, expires_at:u64 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusReply { account:AccountSnapshot, expires_in:u64, expires_at:u64 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingReply { status:String }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogoutReply { ok:bool }
+
+struct Attempt { id:String, verifier:Zeroizing<String>, deadline:Instant }
+struct Session { token:Zeroizing<String>, account_id:String, expires_at:u64 }
+pub struct DesktopAuth {
+    client:Client,
+    attempt:Option<Attempt>,
+    session:Option<Session>,
+    verified:Option<(AccountSnapshot,Instant)>,
+    generation:u64,
+}
+fn base64url_exact(s:&str,digits:usize,bytes:usize)->bool {
+    let canonical_tail=match bytes {
+        16=>b"AQgw".as_slice(),
+        32=>b"AEIMQUYcgkosw048".as_slice(),
+        _=>return false,
+    };
+    s.len()==digits && s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
+        && s.as_bytes().last().is_some_and(|b|canonical_tail.contains(b))
+}
+fn current_unix()->Result<u64,AuthError> {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs()).map_err(|_|AuthError::Invalid)
+}
+fn valid_expiry(expires_in:u64,expires_at:u64)->Result<bool,AuthError>{
+    let now=current_unix()?;
+    // The server sends exact epoch and relative TTL; tolerate only bounded
+    // clock skew, never more than the documented native session lifetime.
+    Ok(expires_in>0 && expires_in<=MAX_SESSION_SECONDS && expires_at>now
+       && expires_at<=now.saturating_add(MAX_SESSION_SECONDS+30)
+       && expires_at.saturating_sub(now).abs_diff(expires_in)<=30)
+}
+fn parse<T:serde::de::DeserializeOwned>(response:Response)->Result<T,AuthError>{
+    parse_bounded(response,MAX_RESPONSE)
+}
+fn parse_bounded<T:serde::de::DeserializeOwned>(response:Response,max:u64)->Result<T,AuthError>{
+    let json_type=response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|h|h.to_str().ok())
+        .and_then(|v|v.split(';').next()).map(|v|v.eq_ignore_ascii_case("application/json")).unwrap_or(false);
+    if !json_type||response.content_length().is_some_and(|n|n>max){return Err(AuthError::Invalid)}
+    // Responses can contain the initial native bearer. Zero the parse buffer.
+    let mut bytes=Zeroizing::new(Vec::new());
+    response.take(max+1).read_to_end(&mut bytes).map_err(|_|AuthError::Network)?;
+    if bytes.len() as u64>max{return Err(AuthError::Invalid)}
+    serde_json::from_slice(&bytes).map_err(|_|AuthError::Invalid)
+}
+fn failure(status:StatusCode)->AuthError {
+    match status {
+        StatusCode::UNAUTHORIZED=>AuthError::NotSignedIn,
+        StatusCode::TOO_MANY_REQUESTS=>AuthError::RateLimited,
+        StatusCode::BAD_REQUEST=>AuthError::Invalid,
+        _=>AuthError::Unavailable,
+    }
+}
+impl DesktopAuth {
+    pub fn new()->Result<Self,AuthError>{
+        let client=Client::builder().redirect(Policy::none()).connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15)).https_only(true)
+            .build().map_err(|_|AuthError::Unavailable)?;
+        Ok(Self{client,attempt:None,session:None,verified:None,generation:0})
+    }
+    fn bump(&mut self)->Result<(),AuthError> {
+        self.generation=self.generation.checked_add(1).ok_or(AuthError::Invalid)?;
+        Ok(())
+    }
+    pub fn has_pending(&self)->bool {self.attempt.as_ref().is_some_and(|a|Instant::now()<a.deadline)}
+    pub fn snapshot(&self)->Option<&AccountSnapshot>{
+        let session=self.session.as_ref()?;
+        if current_unix().ok()? >= session.expires_at{return None}
+        let (a,at)=self.verified.as_ref()?;
+        (at.elapsed()<FRESH_FOR).then_some(a)
+    }
+    /// Valid only for current fresh verified presentation (even pending/None).
+    pub fn verified_generation(&self)->Option<u64>{self.snapshot().map(|_|self.generation)}
+    pub fn fresh_for_seconds(&self)->Option<u64>{
+        self.snapshot()?;
+        let session=self.session.as_ref()?;
+        let (_,checked)=self.verified.as_ref()?;
+        let remaining=FRESH_FOR.checked_sub(checked.elapsed())?.as_secs()
+            .min(session.expires_at.checked_sub(current_unix().ok()?)?);
+        (remaining>0).then_some(remaining)
+    }
+    pub fn start(&mut self)->Result<BrowserLogin,AuthError>{
+        if self.session.is_some(){return Err(AuthError::Busy)}
+        self.attempt=None;self.verified=None;self.bump()?;
+        let mut raw=Zeroizing::new([0u8;32]);
+        getrandom::fill(&mut *raw).map_err(|_|AuthError::Unavailable)?;
+        let verifier=Zeroizing::new(URL_SAFE_NO_PAD.encode(&*raw));
+        let digest=Sha256::digest(verifier.as_bytes());
+        let challenge=URL_SAFE_NO_PAD.encode(&digest);
+        let pairing_code=digest[..4].iter().map(|b|format!("{b:02X}")).collect::<String>();
+        let response=self.client.post(format!("{ORIGIN}{START}"))
+            .header(reqwest::header::CONTENT_TYPE,"application/json")
+            .body(json!({"challenge":challenge}).to_string()).send().map_err(|_|AuthError::Network)?;
+        if response.status()!=StatusCode::CREATED{return Err(failure(response.status()))}
+        let reply:StartReply=parse(response)?;
+        if !base64url_exact(&reply.attempt,43,32)||!(1..=600).contains(&reply.expires_in){return Err(AuthError::Invalid)}
+        let approval_url=format!("{ORIGIN}/desktop-auth?attempt={}",reply.attempt);
+        self.attempt=Some(Attempt{id:reply.attempt,verifier,deadline:Instant::now()+Duration::from_secs(reply.expires_in)});
+        Ok(BrowserLogin{approval_url,pairing_code,expires_in:reply.expires_in})
+    }
+    pub fn cancel(&mut self) {self.attempt=None;}
+    pub fn finish(&mut self)->Result<LoginProgress,AuthError>{
+        let attempt=self.attempt.as_ref().ok_or(AuthError::PendingExpired)?;
+        if Instant::now()>=attempt.deadline{self.attempt=None;return Err(AuthError::PendingExpired)}
+        // The request body never enters web content, logs, process arguments, or
+        // environment. reqwest owns the in-flight TLS body until send completes.
+        #[derive(Serialize)]
+        struct Proof<'a>{attempt:&'a str,verifier:&'a str}
+        let body=Zeroizing::new(serde_json::to_string(&Proof{attempt:&attempt.id,verifier:attempt.verifier.as_str()}).map_err(|_|AuthError::Invalid)?);
+        let response=self.client.post(format!("{ORIGIN}{EXCHANGE}"))
+            .header(reqwest::header::CONTENT_TYPE,"application/json").body(body.as_str().to_owned())
+            .send().map_err(|_|AuthError::Network)?;
+        if response.status()==StatusCode::ACCEPTED{
+            let reply:PendingReply=parse(response)?;
+            if reply.status!="pending"{return Err(AuthError::Invalid)}
+            return Ok(LoginProgress::Pending)
+        }
+        if response.status()!=StatusCode::OK{
+            let error=failure(response.status());
+            if matches!(error,AuthError::Invalid|AuthError::NotSignedIn){self.attempt=None}
+            return Err(error)
+        }
+        self.attempt=None;
+        let reply:ExchangeReply=parse(response)?;
+        let token=Zeroizing::new(reply.token);
+        if !base64url_exact(&token,43,32)||!reply.account.valid()||!valid_expiry(reply.expires_in,reply.expires_at)?{return Err(AuthError::Invalid)}
+        self.session=Some(Session{token,account_id:reply.account.account_id.clone(),expires_at:reply.expires_at});
+        self.verified=Some((reply.account.clone(),Instant::now()));
+        Ok(LoginProgress::Verified(reply.account))
+    }
+    pub fn verify(&mut self)->Result<AccountSnapshot,AuthError>{
+        self.verified=None;
+        let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
+        if current_unix()? >= session.expires_at{self.session=None;self.bump()?;return Err(AuthError::NotSignedIn)}
+        let response=self.client.get(format!("{ORIGIN}{SESSION}")).bearer_auth(session.token.as_str()).send().map_err(|_|AuthError::Network)?;
+        if response.status()!=StatusCode::OK{
+            let error=failure(response.status());
+            if error==AuthError::NotSignedIn{self.session=None;self.bump()?}
+            return Err(error)
+        }
+        let reply:StatusReply=parse(response)?;
+        if !reply.account.valid()||reply.account.account_id!=session.account_id||reply.expires_at!=session.expires_at
+            ||!valid_expiry(reply.expires_in,reply.expires_at)? {
+            self.session=None;self.bump()?;
+            return Err(AuthError::Invalid)
+        }
+        self.verified=Some((reply.account.clone(),Instant::now()));
+        Ok(reply.account)
+    }
+    pub fn verify_principal(&mut self)->Result<VerifiedPrincipal,AuthError>{
+        let a=self.verify()?;
+        if !a.has_workspace_access(){return Err(AuthError::NotSignedIn)}
+        let expires_at=self.session.as_ref().ok_or(AuthError::NotSignedIn)?.expires_at;
+        Ok(VerifiedPrincipal{account_id:a.account_id,account_revision:a.revision,generation:self.generation,
+            expires_at,access:a.access,agent_id:None})
+    }
+    /// This is the sole additional native bearer operation. HTTP verb and
+    /// URI are constants; no remote content can select a path, token, or user.
+    pub fn get_server_runs(&mut self)->Result<ServerRuns,AuthError>{
+        let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
+        if current_unix()? >= session.expires_at{self.session=None;self.verified=None;self.bump()?;return Err(AuthError::NotSignedIn)}
+        let response=match self.client.get(format!("{ORIGIN}{SERVER_RUNS}")).bearer_auth(session.token.as_str()).send(){
+            Ok(r)=>r,
+            Err(_)=>{self.verified=None;return Err(AuthError::Network)}
+        };
+        if response.status()!=StatusCode::OK{
+            let status=response.status();self.verified=None;
+            if status==StatusCode::UNAUTHORIZED{self.session=None;self.bump()?}
+            return Err(if status==StatusCode::FORBIDDEN {AuthError::NotSignedIn}else{failure(status)})
+        }
+        let runs:ServerRuns=match parse_bounded(response,MAX_SERVER_RUNS_RESPONSE){
+            Ok(r)=>r,
+            Err(e)=>{self.verified=None;return Err(e)}
+        };
+        if !runs.valid(){self.verified=None;return Err(AuthError::Invalid)}
+        Ok(runs)
+    }
+    pub fn logout(&mut self)->Result<(),AuthError>{
+        self.attempt=None;self.verified=None;
+        let session=self.session.take();self.bump()?;
+        let Some(session)=session else{return Ok(())};
+        let response=self.client.post(format!("{ORIGIN}{LOGOUT}")).bearer_auth(session.token.as_str())
+            .send().map_err(|_|AuthError::RevocationUnconfirmed)?;
+        if response.status()!=StatusCode::OK{return Err(AuthError::RevocationUnconfirmed)}
+        let reply:LogoutReply=parse(response).map_err(|_|AuthError::RevocationUnconfirmed)?;
+        if reply.ok{Ok(())}else{Err(AuthError::RevocationUnconfirmed)}
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]fn canonical_token_shapes(){assert!(base64url_exact(&URL_SAFE_NO_PAD.encode([0u8;32]),43,32));assert!(!base64url_exact(&format!("{}B","A".repeat(42)),43,32));assert!(!base64url_exact(&"A".repeat(22),43,32))}
+    #[test]fn fixed_server_projection_requires_canonical_graph_order(){
+        let mut runs:ServerRuns=serde_json::from_value(json!({
+            "schema":1,"mode":"server","pipeline":"video",
+            "runs":[{"run_id":"demo","graph":"clip-v9","revision":1,"steps":[
+                {"id":"01-autoclip","state":"done","agent":"Muse"},
+                {"id":"02-upload","state":"pending","agent":null}]}],
+            "freshness":{"observed_at":null,"stale":true}
+        })).unwrap();
+        assert!(runs.valid());runs.runs[0].steps.swap(0,1);assert!(!runs.valid());
+        runs.runs[0].steps.swap(0,1);runs.mode="local".into();assert!(!runs.valid());runs.mode="server".into();
+        runs.freshness.stale=false;assert!(!runs.valid());runs.freshness.stale=true;assert!(runs.valid());
+    }
+    #[test]fn canonical_account_requires_approved_grant(){
+        let mut a=AccountSnapshot{account_id:URL_SAFE_NO_PAD.encode([1u8;16]),email:"person@example.test".into(),status:"pending".into(),access:"none".into(),revision:1};
+        assert!(a.valid());assert!(!a.has_workspace_access());a.status="approved".into();a.access="read_only".into();assert!(a.valid());assert!(a.has_workspace_access());a.revision=0;assert!(!a.valid())
+    }
+}

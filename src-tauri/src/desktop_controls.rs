@@ -38,8 +38,8 @@ impl DesktopControls {
         let downloads = self.downloads.lock().map(|mut tracker| tracker.summary(Instant::now()))
             .unwrap_or_else(|_| "Download status unavailable.".into());
         PanelData {
-            settings: format!("{}\n\nStartup registration: {}\n\nSigned native updates: disabled until release trust is provisioned. Website updates are independent.",
-                self.prefs.summary(), desktop_autostart::status().label()),
+            settings: format!("{}\n\nStartup registration: {}\n\n{}",
+                self.prefs.summary(), desktop_autostart::status().label(), desk_actions::update_status_text()),
             sdk: self.sdk.summary(),
             notifications: self.notices.panel_summary(),
             downloads,

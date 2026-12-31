@@ -1,6 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod main_window;
+mod local_workspace_window;
+mod local_workspace_bridge;
+mod desktop_auth;
+mod sdk_handoff;
+mod desktop_mcp_broker;
+mod desktop_mcp_external;
+mod local_mcp_pair;
+mod local_runtime_process;
+#[cfg(target_os="windows")]
+mod local_runtime_windows;
 mod window_state;
 mod startup_idle;
 mod native_icons;
@@ -387,6 +397,7 @@ fn build_tray(app: &tauri::App, monitor_slot: MonitorSlot) -> tauri::Result<Tray
     #[cfg(target_os = "macos")]
     let _ = terminal.set_icon_templated(Some(terminal_menu_icon()));
     let tools = SubmenuBuilder::new(app, "Desktop tools")
+        .item(&MenuItemBuilder::with_id("tray_local_workspace", "Local workspace").build(app)?)
         .item(&MenuItemBuilder::with_id("tray_desktop_settings", "Settings").build(app)?)
         .item(&MenuItemBuilder::with_id("tray_desktop_sdk", "Python SDK").build(app)?)
         .item(&MenuItemBuilder::with_id("tray_desktop_downloads", "Downloads").build(app)?)
@@ -463,7 +474,21 @@ fn main() {
             }
             // Duplicate autostart and malformed/extra arguments do nothing.
         }))
+        .invoke_handler(tauri::generate_handler![
+            local_workspace_bridge::local_workspace_state,
+            local_workspace_bridge::native_login,
+            local_workspace_bridge::native_logout,
+            local_workspace_bridge::local_create_run,
+            local_workspace_bridge::local_delete_run,
+            local_workspace_bridge::native_server_runs,
+            local_workspace_bridge::native_cli,
+            local_mcp_pair::native_mcp_start,
+            local_mcp_pair::native_mcp_status,
+            local_mcp_pair::native_mcp_decide,
+            local_mcp_pair::native_mcp_cancel,
+        ])
         .setup(move |app| {
+            app.manage(local_workspace_bridge::Bridge::new());
             let window_state = window_state::Store::open(app.path().app_config_dir().ok());
             let state = ShellState::new(cold_deep.unwrap_or_else(|| window_state.service()));
             let downloads = Arc::new(Mutex::new(downloads::Downloads::default()));
@@ -507,6 +532,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             let _ = terminal.set_icon_templated(Some(terminal_menu_icon()));
             let tools = SubmenuBuilder::new(app, "Desktop tools")
+                .item(&MenuItemBuilder::with_id("local_workspace", "Local workspace").build(app)?)
                 .item(&MenuItemBuilder::with_id("desktop_settings", "Settings").build(app)?)
                 .item(&MenuItemBuilder::with_id("desktop_sdk", "Python SDK").build(app)?)
                 .item(&MenuItemBuilder::with_id("desktop_downloads", "Downloads").accelerator("CmdOrCtrl+J").build(app)?)
@@ -852,6 +878,9 @@ fn main() {
                 desktop_panel::invalidate_pending(handle);
                 if controls.handle_menu(handle, id) { return; }
                 match id {
+                    "local_workspace" | "tray_local_workspace" => {
+                        local_workspace_window::open_from_menu(handle);
+                    }
                     "workflow" | "console" | "tray_workflow" | "tray_console" => {
                         if let Ok(mut d) = downloads.lock() { d.cancel_approval(); }
                         desktop_panel::close(handle);

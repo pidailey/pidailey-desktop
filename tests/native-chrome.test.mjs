@@ -47,7 +47,31 @@ test('native chrome and terminal cannot enlarge the remote WebView trust boundar
   assert.match(sdkProbe, /PROBE_TIMEOUT/);
   assert.match(sdkProbe, /PROBE_LIMIT/);
   assert.doesNotMatch(sdkProbe, /[\x22\x27](?:cmd(?:\.exe)?|powershell(?:\.exe)?|pwsh(?:\.exe)?)[\x22\x27]/i);
-  for (const other of rust.filter(p => p !== terminal && p !== sdkManager)) {
+  const runtime = resolve(root, "src-tauri/src/local_runtime_process.rs");
+  const runtimeSrc = readFileSync(runtime,"utf8");
+  assert.equal((runtimeSrc.match(/\bCommand::new\(/g)??[]).length,1);
+  assert.match(runtimeSrc,/Path::new\("\/usr\/bin\/python3"\)/);
+  assert.match(runtimeSrc,/\.arg\("-I"\)\.arg\("-B"\)/);
+  assert.match(runtimeSrc,/\.env_clear\(\)/);
+  assert.match(runtimeSrc,/DEADLINE/);
+  assert.match(runtimeSrc,/MAX_OUTPUT/);
+  const sdkHandoff = resolve(root,"src-tauri/src/sdk_handoff.rs");
+  const handoffSrc = readFileSync(sdkHandoff,"utf8");
+  assert.equal((handoffSrc.match(/\bCommand::new\(/g)??[]).length,3);
+  assert.match(handoffSrc,/\.arg\("--desktop-handoff"\)/);
+  assert.match(handoffSrc,/UnixStream::pair\(\)/);
+  assert.match(handoffSrc,/cmd\.env_clear\(\)/);
+  const windowsRuntime=resolve(root,"src-tauri/src/local_runtime_windows.rs");
+  const windowsSdk=resolve(root,"src-tauri/src/sdk_handoff_windows.rs");
+  const mcpBroker=resolve(root,"src-tauri/src/desktop_mcp_broker.rs");
+  assert.match(readFileSync(windowsRuntime,'utf8'),/\.arg\("-I"\)\.arg\("-B"\)/);
+  assert.match(readFileSync(windowsRuntime,'utf8'),/PYTHON_PIN/);
+  assert.match(readFileSync(windowsSdk,'utf8'),/CreateProcessW/);
+  assert.match(readFileSync(mcpBroker,'utf8'),/UnixStream::pair/);
+  const mcpExternal=resolve(root,"src-tauri/src/desktop_mcp_external.rs");
+  const externalProduction=readFileSync(mcpExternal,'utf8').split('#[cfg(all(test,')[0];
+  assert.doesNotMatch(externalProduction,/\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
+  for (const other of rust.filter(p => ![terminal,sdkManager,runtime,sdkHandoff,windowsRuntime,windowsSdk,mcpBroker,mcpExternal].includes(p))) {
     assert.doesNotMatch(readFileSync(other, 'utf8'), /\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
   }
   for (const page of filesUnder(join(root,'frontend')).filter(p => /\.(?:html|js|mjs|css)$/.test(p))) {
