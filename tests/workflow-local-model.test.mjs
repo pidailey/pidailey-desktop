@@ -218,3 +218,57 @@ test('assigned agent scope confirmation and peer approval are independent exact 
  assert.equal(normalizeAgentPair({...agentWaiting,socketPath:'/tmp/../agent.sock'},agentTarget),null);
  assert.equal(normalizeAgentPair({...agentWaiting,phase:'active',expiresIn:900},agentTarget).command,null);
 });
+
+const winPipe=String.raw`\\.\pipe\Pidailey.MCP.`+'a'.repeat(32);
+const winPeer={pid:200,executable:String.raw`C:\Program Files\Trusted Agent\agent.exe`,parentPid:80,parentExecutable:String.raw`C:\Program Files\Trusted Agent\client.exe`};
+const winWait={phase:'waiting',attemptId:'native-win-pair',transport:'windows_pipe',platform:'windows',pipeName:winPipe,expiresIn:90};
+test('Windows MCP capability never inferred from platform or local runtime, only explicit verified native flags/transport',()=>{
+ const off=normalizeState({...signed,mcpTransport:'windows_pipe',mcpAvailable:false,agentMcpAvailable:false});
+ assert.equal(off.mcpAvailable,false);assert.equal(off.agentMcpAvailable,false);
+ const on=normalizeState({...signed,mcpTransport:'windows_pipe',mcpAvailable:true,agentMcpAvailable:true});
+ assert.equal(on.mcpAvailable,true);assert.equal(on.agentMcpAvailable,true);assert.equal(on.mcpTransport,'windows_pipe');
+ for(const value of [null,'windows','pipe','tcp','unknown']){
+   const x=normalizeState({...signed,mcpTransport:value,mcpAvailable:true,agentMcpAvailable:true});
+   assert.equal(x.mcpAvailable,false);assert.equal(x.agentMcpAvailable,false);
+ }
+ const legacy=normalizeState({...signed,mcpAvailable:true});assert.equal(legacy.mcpTransport,'unix_socket');
+ const reader=normalizeState({...signed,account:{...signed.account,role:'Read only'},mcpTransport:'windows_pipe',mcpAvailable:true,agentMcpAvailable:true});
+ assert.equal(reader.mcpAvailable,true);assert.equal(reader.agentMcpAvailable,false);
+});
+test('Windows pipe config uses exact case and local namespace JSON only, rejects mixing and arbitrary pipe/UNC paths',()=>{
+ const w=normalizeMcpState(winWait,'windows_pipe');
+ assert.equal(w.commandKind,'config');assert.deepEqual(JSON.parse(w.command),{command:'pidailey-local-mcp',args:['--pipe',winPipe]});
+ assert.equal(normalizeMcpState(winWait,'unix_socket'),null);
+ assert.equal(normalizeMcpState({...winWait,platform:undefined},'windows_pipe'),null);
+ assert.equal(normalizeMcpState({...winWait,transport:'unix_socket'},'windows_pipe'),null);
+ for(const bad of [String.raw`\\server\pipe\Pidailey.MCP.`+'a'.repeat(32),String.raw`\\.\pipe\Other.`+'a'.repeat(32),
+     winPipe+'x',winPipe.toUpperCase(),winPipe+'\n',winPipe+' --help',winPipe.replace('Pidailey','pidailey')]){
+   assert.equal(normalizeMcpState({...winWait,pipeName:bad},'windows_pipe'),null);
+ }
+ assert.equal(normalizeMcpState({...winWait,socketPath:'/tmp/mcp.sock'},'windows_pipe'),null);
+ assert.equal(normalizeMcpState({...mcpWaiting,pipeName:winPipe},'unix_socket'),null);
+});
+test('Windows peer approval uses actual local absolute process/parent display only; no command after peer acceptance',()=>{
+ const active=normalizeMcpState({...winWait,phase:'approve',expiresIn:30,peer:winPeer},'windows_pipe');
+ assert.equal(active.command,null);assert.deepEqual(active.peer,winPeer);
+ assert.deepEqual(buildMcpDecision(active,true),{attemptId:winWait.attemptId,approve:true});
+ for(const executable of ['agent.exe','..\\agent.exe',String.raw`\\host\share\agent.exe`,String.raw`C:\dir\..\agent.exe`,String.raw`C:\dir\agent.exe|argument`]){
+   assert.equal(normalizeMcpState({...winWait,phase:'approve',expiresIn:30,peer:{...winPeer,executable}},'windows_pipe'),null);
+ }
+ const extended={...winPeer,parentExecutable:String.raw`\\?\C:\Program Files\Client\client.exe`};
+ assert.deepEqual(normalizeMcpState({...winWait,phase:'approve',expiresIn:30,peer:extended},'windows_pipe').peer,extended);
+ assert.equal(normalizeMcpState({...winWait,phase:'active',expiresIn:900,peer:null},'windows_pipe').command,null);
+});
+test('assigned Windows agent scope confirmation remains independent of pipe and external peer approval',()=>{
+ const prepare=normalizeAgentPair(prepared,agentTarget,'windows_pipe');
+ assert.equal(prepare.phase,'confirmScope');assert.equal(prepare.command,undefined);
+ assert.equal(normalizeAgentPair({...prepared,pipeName:winPipe},agentTarget,'windows_pipe'),null);
+ assert.equal(normalizeAgentPair({...prepared,platform:'linux',transport:'unix_socket'},agentTarget,'windows_pipe'),null);
+ const raw={...agentWaiting,platform:'windows',transport:'windows_pipe',pipeName:winPipe};delete raw.socketPath;
+ const w=normalizeAgentPair(raw,agentTarget,'windows_pipe');
+ assert.deepEqual(JSON.parse(w.command),{command:'pidailey-local-agent-mcp',args:['--pipe',winPipe]});
+ assert.equal(buildAgentPairDecision(w,true),null);
+ const approve=normalizeAgentPair({...raw,phase:'approvePeer',expiresIn:30,peer:winPeer},agentTarget,'windows_pipe');
+ assert.equal(approve.command,null);assert.deepEqual(buildAgentPairDecision(approve,true),{command:'native_agent_mcp_decide',request:{attemptId:raw.attemptId,approve:true}});
+ assert.equal(normalizeAgentPair(raw,agentTarget,'unix_socket'),null);
+});

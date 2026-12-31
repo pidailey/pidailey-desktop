@@ -38,5 +38,5 @@ test('scoped MCP calls use fixed worker only and verify same native principal be
  assert.match(op,/local_agent_worker::call\(/);
  assert.match(worker,/local_runtime_process::call_agent\(/);
  assert.doesNotMatch(worker,/Command::new|TcpStream|shell/);
- assert.match(bridge,/cfg!\(target_os="linux"\) && full && local_runtime_process::agent_runtime_available/);
+ assert.match(bridge,/transport.is_some\(\) && full && local_runtime_process::agent_runtime_available/);
 });

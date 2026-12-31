@@ -442,3 +442,97 @@ test('assigned agent pairing requires user scope confirmation and separate expli
    assert.match(ids['agent-pair-status'].textContent,/No active/);
  }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();Date.now=realNow;delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
 });
+
+test('Windows read-only MCP uses exact native verified transport and two explicit steps, copyable JSON only',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let state={...base,mcpTransport:'windows_pipe',mcpAvailable:false},pair={phase:'ended'};const calls=[];
+ const pipeName=String.raw`\\.\pipe\Pidailey.MCP.`+'a'.repeat(32);
+ const waiting={phase:'waiting',attemptId:'windows-read-pair',platform:'windows',transport:'windows_pipe',pipeName,expiresIn:90};
+ const peer={...waiting,phase:'approve',expiresIn:30,peer:{pid:321,executable:String.raw`C:\Program Files\Client\agent.exe`,parentPid:123,parentExecutable:String.raw`C:\Program Files\Client\host.exe`}};
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push([command,structuredClone(args)]);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_mcp_status')return pair;
+   if(command==='native_mcp_start'){pair=waiting;return pair;}
+   if(command==='native_mcp_decide'){assert.deepEqual(args,{request:{attemptId:waiting.attemptId,approve:true}});pair={...waiting,phase:'active',expiresIn:1};return pair;}
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?windows-mcp-read');await turn();
+   assert.equal(ids['mcp-open'].hidden,true);await ids['mcp-open'].emit('click');assert.equal(calls.length,1);
+   state={...state,mcpAvailable:true};await ids.refresh.emit('click');await turn();assert.equal(ids['mcp-open'].hidden,false);
+   await ids['mcp-open'].emit('click');await turn();assert.match(ids['mcp-transport-description'].textContent,/Windows · Local named pipe/);
+   assert.equal(ids['mcp-start'].hidden,false);assert.equal(calls.some(([name])=>name==='native_mcp_start'),false);
+   await ids['mcp-start'].emit('click');await turn();assert.equal(ids['mcp-command-label'].textContent,'MCP client configuration');
+   assert.deepEqual(JSON.parse(ids['mcp-command'].value),{command:'pidailey-local-mcp',args:['--pipe',pipeName]});
+   assert.equal(ids['mcp-approve'].hidden,true);
+   pair=peer;await ids['mcp-refresh'].emit('click');await turn();
+   assert.equal(ids['mcp-command'].value,'');assert.equal(ids['mcp-command-panel'].hidden,true);assert.match(ids['mcp-parent-executable'].textContent,/host.exe/);
+   assert.equal(calls.some(([name])=>name==='native_mcp_decide'),false);
+   await ids['mcp-approve'].emit('click');await turn();
+   assert.match(ids['mcp-status'].textContent,/Connected/);assert.equal(ids['mcp-command'].value,'');
+   const beforeExpiry=calls.length;await new Promise(resolve=>setTimeout(resolve,1100));
+   assert.equal(calls.length,beforeExpiry);assert.match(ids['mcp-status'].textContent,/expired/);
+   // A same-account transport change is a new native capability boundary.
+   state={...state,mcpTransport:'unix_socket'};await ids.refresh.emit('click');await turn();
+   assert.equal(ids['mcp-dialog'].open,false);assert.equal(ids['mcp-peer-executable'].textContent,'');assert.equal(ids['mcp-command'].value,'');
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('Windows assigned-agent handshake displays named pipe JSON only after explicit scope confirmation and peer approval',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const action={stageId:'01-research',agentId:'gemini',attempt:1};
+ const run={scope:'local_only',mode:'local',runId:'local-win-agent',graph:'video-v8-topic',runType:'original',title:'Assigned task',status:'local_pending',runInstance:'win-instance',revision:1,canDelete:false,agentActions:[action]};
+ const state={...base,agentMcpAvailable:true,mcpTransport:'windows_pipe',runs:[run]};let pair={phase:'ended'};const calls=[];
+ const prepared={confirmationId:'b'.repeat(32),expiresIn:60,runId:run.runId,graph:run.graph,runInstance:run.runInstance,revision:1,...action,scope:'assigned_local_agent',
+   canReadTask:true,canClaim:true,canUpdateProgress:true,canSubmitManifest:true,canApprove:false,canPublish:false};
+ const pipeName=String.raw`\\.\pipe\Pidailey.MCP.`+'c'.repeat(32);
+ const waiting={phase:'waiting',attemptId:'d'.repeat(32),platform:'windows',transport:'windows_pipe',scope:{mode:'assigned_agent',runId:run.runId,graph:run.graph,runInstance:run.runInstance,revision:1,...action,expiresAt:2000000000},pipeName,expiresIn:90};
+ const peer={...waiting,phase:'approvePeer',expiresIn:30,peer:{pid:222,executable:String.raw`C:\Agent\agent.exe`,parentPid:123,parentExecutable:String.raw`C:\Agent\host.exe`}};
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push([command,structuredClone(args)]);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_agent_mcp_prepare'){assert.deepEqual(args,{request:{runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:1,...action}});pair={phase:'confirmScope',selection:prepared};return prepared;}
+   if(command==='native_agent_mcp_status')return pair;
+   if(command==='native_agent_mcp_confirm'){assert.deepEqual(args,{request:{confirmationId:prepared.confirmationId,approve:true}});pair=waiting;return pair;}
+   if(command==='native_agent_mcp_decide'){assert.deepEqual(args,{request:{attemptId:waiting.attemptId,approve:true}});pair={...waiting,phase:'active',expiresIn:800};return pair;}
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?windows-mcp-agent');await turn();
+   assert.equal(ids['agent-mcp-open'].hidden,false);
+   await ids['run-list'].querySelectorAll('button')[0].emit('click');await turn();
+   assert.match(ids['agent-transport-description'].textContent,/Windows · Local named pipe/);
+   assert.equal(ids['agent-pair-approve'].textContent,'Confirm scope');assert.equal(ids['agent-pair-command'].value,'');
+   assert.equal(calls.some(([name])=>name==='native_agent_mcp_confirm'),false);
+   await ids['agent-pair-approve'].emit('click');await turn();
+   assert.deepEqual(JSON.parse(ids['agent-pair-command'].value),{command:'pidailey-local-agent-mcp',args:['--pipe',pipeName]});
+   pair={...peer,transport:'unix_socket'};await ids['agent-pair-refresh'].emit('click');await turn();
+   assert.equal(ids['agent-pair-command'].value,'');assert.equal(ids['agent-pair-approve'].hidden,true);assert.match(ids['agent-pair-error'].textContent,/could not be verified/);
+   await ids['agent-pair-approve'].emit('click');assert.equal(calls.some(([name])=>name==='native_agent_mcp_decide'),false);
+   pair=peer;await ids['agent-pair-refresh'].emit('click');await turn();
+   assert.equal(ids['agent-pair-command'].value,'');assert.equal(ids['agent-pair-approve'].textContent,'Approve connection');assert.match(ids['agent-pair-parent'].textContent,/host.exe/);
+   await ids['agent-pair-approve'].emit('click');await turn();assert.match(ids['agent-pair-status'].textContent,/Connected/);
+   doc.visibilityState='hidden';doc.listeners.visibilitychange();assert.equal(ids['agent-pair-dialog'].open,false);assert.equal(ids['agent-pair-command'].value,'');
+   const count=calls.length;await ids['agent-pair-approve'].emit('click');await turn();assert.equal(calls.length,count);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+test('hidden Windows read-only pending pipe display is scrubbed and no native background status call follows',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const state={...base,mcpTransport:'windows_pipe',mcpAvailable:true};const calls=[];
+ const pipeName=String.raw`\\.\pipe\Pidailey.MCP.`+'f'.repeat(32);
+ globalThis.__TAURI_INTERNALS__={async invoke(command,args){
+   calls.push(command);
+   if(command==='local_workspace_state')return structuredClone(state);
+   if(command==='native_mcp_status')return {phase:'ended'};
+   if(command==='native_mcp_start')return {phase:'waiting',attemptId:'one',platform:'windows',transport:'windows_pipe',pipeName,expiresIn:90};
+   throw Error(command);
+ }};
+ try{
+   await import('../frontend/workflow-local.mjs?windows-mcp-hidden');await turn();
+   await ids['mcp-open'].emit('click');await turn();await ids['mcp-start'].emit('click');await turn();
+   assert.deepEqual(JSON.parse(ids['mcp-command'].value).args,['--pipe',pipeName]);
+   doc.visibilityState='hidden';doc.listeners.visibilitychange();const count=calls.length;
+   assert.equal(ids['mcp-dialog'].open,false);assert.equal(ids['mcp-command'].value,'');
+   await ids['mcp-refresh'].emit('click');await ids['mcp-approve'].emit('click');await turn();assert.equal(calls.length,count);
+ }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});

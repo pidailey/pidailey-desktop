@@ -15,9 +15,9 @@ const dom=Object.fromEntries([
   'create-dialog','create-form','run-id','format','run-type','topic-field','topic','reference-field',
   'reference-url','assignments','create-error','submit-create','delete-dialog','delete-description',
   'delete-error','cancel-delete','confirm-delete',
-  'agent-mcp-open','agent-pair-dialog','agent-pair-close','agent-pair-status','agent-pair-scope','agent-pair-run','agent-pair-stage','agent-pair-agent','agent-pair-attempt','agent-pair-command-panel','agent-pair-command-label','agent-pair-command','agent-pair-select','agent-pair-peer','agent-pair-executable','agent-pair-pid','agent-pair-parent','agent-pair-parent-pid','agent-pair-error','agent-pair-refresh','agent-pair-reject','agent-pair-approve','agent-pair-cancel',
+  'agent-mcp-open','agent-transport-description','agent-pair-dialog','agent-pair-close','agent-pair-status','agent-pair-scope','agent-pair-run','agent-pair-stage','agent-pair-agent','agent-pair-attempt','agent-pair-command-panel','agent-pair-command-label','agent-pair-command','agent-pair-select','agent-pair-peer','agent-pair-executable','agent-pair-pid','agent-pair-parent','agent-pair-parent-pid','agent-pair-error','agent-pair-refresh','agent-pair-reject','agent-pair-approve','agent-pair-cancel',
   'review-dialog','review-heading','review-close','review-cancel','review-context','review-status','review-info','review-agent','review-attempt','review-digest','review-artifacts','review-gate-field','review-gate-label','review-gates','review-confirm','review-error','review-reject','review-approve',
-  'mcp-dialog','mcp-close','mcp-status','mcp-command-panel','mcp-command-label','mcp-command','mcp-select','mcp-peer',
+  'mcp-transport-description','mcp-dialog','mcp-close','mcp-status','mcp-command-panel','mcp-command-label','mcp-command','mcp-select','mcp-peer',
   'mcp-peer-executable','mcp-peer-pid','mcp-parent-executable','mcp-parent-pid','mcp-error','mcp-refresh','mcp-start','mcp-deny','mcp-approve','mcp-cancel'
 ].map(id=>[id,$(id)]));
 const transport=createTransport(globalThis.__TAURI_INTERNALS__);
@@ -292,6 +292,7 @@ function applyState(raw){
    if(dom['create-dialog'].open)dom['create-dialog'].close();
    if(dom['delete-dialog'].open)dom['delete-dialog'].close();
  }
+ if(next.mcpTransport!==state.mcpTransport){clearMcp(true);clearAgentPair(true);}
  if(!next.mcpAvailable||!next.localAvailable||!next.workspaceAccess)clearMcp(true);
  if(!next.agentMcpAvailable||!next.localAvailable||!next.workspaceAccess)clearAgentPair(true);
  if(reviewTarget&&!reviewTargetCurrent(next))clearReview(true);
@@ -546,8 +547,10 @@ function agentTargetCurrent(candidate,phase){
  const target=buildAgentTarget(run,action);
  return !!target&&JSON.stringify(target)===JSON.stringify(candidate);
 }
+function mcpTransportLabel(){return state.mcpTransport==='windows_pipe'?'Windows · Local named pipe':state.mcpTransport==='unix_socket'?'Linux · Local Unix socket':'Local transport unavailable';}
 function renderAgentPair(){
  if(!dom['agent-pair-dialog'].open)return;
+ dom['agent-transport-description'].textContent=mcpTransportLabel()+' · One assigned local stage. Separate from read-only MCP.';
  const v=agentPairView,phase=v?.phase,expired=!!v&&phase!=='ended'&&agentPairDeadline<=Date.now();
  const current=v?.target&&agentTargetCurrent(v.target,phase);
  const seconds=Math.max(0,Math.ceil((agentPairDeadline-Date.now())/1000));
@@ -582,7 +585,7 @@ function renderAgentPair(){
  for(const id of ['agent-pair-approve','agent-pair-reject','agent-pair-cancel','agent-pair-refresh'])dom[id].disabled=agentPairBusy;
 }
 function setAgentPair(raw){
- const next=normalizeAgentPair(raw,agentPairTarget);
+ const next=normalizeAgentPair(raw,agentPairTarget,state.mcpTransport);
  if(!next){agentPairView=null;agentPairDeadline=0;agentPairError='Native pairing response could not be verified.';return false;}
  if(next.target&&!agentTargetCurrent(next.target,next.phase)){agentPairView=next;agentPairError='The selected task has changed.';agentPairDeadline=Date.now();return false;}
  const changed=next.phase!==agentPairView?.phase||next.attemptId!==agentPairView?.attemptId||next.confirmationId!==agentPairView?.confirmationId;
@@ -596,6 +599,11 @@ function setAgentPair(raw){
 }
 function scheduleAgentPair(){
  clearAgentPairTimer();
+ // Windows active expiry is a local display deadline, not a status poll.
+ if(document.visibilityState==='visible'&&dom['agent-pair-dialog'].open&&agentPairView?.phase==='active'&&agentPairView.transport==='windows_pipe'){
+   if(agentPairDeadline>Date.now())agentPairTimer=setTimeout(()=>{agentPairTimer=null;if(document.visibilityState==='visible'&&dom['agent-pair-dialog'].open){renderAgentPair();if(agentPairDeadline>Date.now())scheduleAgentPair();}},Math.max(1,agentPairDeadline-Date.now()));
+   return;
+ }
  if(document.visibilityState!=='visible'||!dom['agent-pair-dialog'].open||!agentPairView||
     !['confirmScope','waiting','approvePeer'].includes(agentPairView.phase)||agentPairDeadline<=Date.now()||agentPairPollCount>=32)return;
  agentPairTimer=setTimeout(()=>{
@@ -647,16 +655,17 @@ function clearMcp(closeDialog=false){
 function mcpAllowed(){return freshWorkspace()&&state.localAvailable&&state.mcpAvailable&&mode==='local'&&document.visibilityState==='visible';}
 function renderMcp(){
  if(!dom['mcp-dialog'].open)return;
+ dom['mcp-transport-description'].textContent=mcpTransportLabel()+' · Read-only local metadata. No agent execution, file uploads or server access.';
  const phase=mcpView?.phase;
  const pending=phase==='waiting'||phase==='approve';
- const expired=pending&&mcpDeadline<=Date.now();
+ const expired=(pending||phase==='active'&&mcpView?.transport==='windows_pipe')&&mcpDeadline<=Date.now();
  const seconds=expired?0:Math.max(0,Math.ceil((mcpDeadline-Date.now())/1000));
  const decisionPending=phase==='approve'&&(mcpView.decisionPending||mcpLocalDecision===mcpView.attemptId);
  const validApproval=phase==='approve'&&mcpView.peer&&!expired&&!decisionPending;
  dom['mcp-status'].textContent=mcpBusy&&!mcpView?'Checking local companion…':
     phase==='waiting'?(expired?'Pairing expired. Refresh to check current status.':`Waiting for your trusted MCP client · ${seconds}s`):
     phase==='approve'?(expired?'Approval expired. Refresh to check current status.':decisionPending?'Approval submitted; waiting for native verification.':`Connection requests your approval · ${seconds}s`):
-    phase==='active'?'Connected · Read-only metadata':phase==='ended'?'No active MCP connection.':'Local MCP status unavailable.';
+    phase==='active'?(expired?'Connection status expired. Refresh to check.':'Connected · Read-only metadata'):phase==='ended'?'No active MCP connection.':'Local MCP status unavailable.';
  dom['mcp-command-panel'].hidden=!mcpView?.command||expired;
  dom['mcp-command-label'].textContent=mcpView?.commandKind==='config'?'MCP client configuration':'Companion command';
  dom['mcp-command'].value=!expired?(mcpView?.command??''):'';
@@ -666,16 +675,16 @@ function renderMcp(){
  dom['mcp-start'].hidden=phase!=='ended';
  dom['mcp-approve'].hidden=!validApproval;
  dom['mcp-deny'].hidden=!validApproval;
- dom['mcp-cancel'].hidden=!['waiting','approve','active'].includes(phase);
+ dom['mcp-cancel'].hidden=!['waiting','approve','active'].includes(phase)&&!(!mcpView&&mcpError);
  dom['mcp-cancel'].textContent=phase==='active'?'Disconnect':'Stop pairing';
  for(const id of ['mcp-start','mcp-deny','mcp-approve','mcp-cancel','mcp-refresh'])dom[id].disabled=mcpBusy;
 }
 function setMcpView(raw){
- const next=normalizeMcpState(raw);
+ const next=normalizeMcpState(raw,state.mcpTransport);
  if(!next){mcpView=null;mcpDeadline=0;mcpError='The native MCP response could not be verified.';return false;}
  const changed=mcpView?.attemptId!==next.attemptId||mcpView?.phase!==next.phase;
  if(next.attemptId!==mcpView?.attemptId||next.phase!=='approve')mcpLocalDecision=null;
- if(next.phase==='waiting'||next.phase==='approve'){
+ if(next.phase==='waiting'||next.phase==='approve'||next.phase==='active'&&next.transport==='windows_pipe'){
    const deadline=Date.now()+next.expiresIn*1000;
    mcpDeadline=changed?deadline:Math.min(mcpDeadline,deadline);
    if(changed)mcpPollCount=0;
@@ -685,6 +694,10 @@ function setMcpView(raw){
 }
 function scheduleMcp(){
  clearMcpTimer();
+ if(document.visibilityState==='visible'&&dom['mcp-dialog'].open&&mcpView?.phase==='active'&&mcpView.transport==='windows_pipe'){
+   if(mcpDeadline>Date.now())mcpTimer=setTimeout(()=>{mcpTimer=null;if(document.visibilityState==='visible'&&dom['mcp-dialog'].open){renderMcp();if(mcpDeadline>Date.now())scheduleMcp();}},Math.max(1,mcpDeadline-Date.now()));
+   return;
+ }
  if(document.visibilityState!=='visible'||!dom['mcp-dialog'].open||!mcpView||!['waiting','approve'].includes(mcpView.phase)||mcpDeadline<=Date.now()||mcpPollCount>=32)return;
  mcpTimer=setTimeout(()=>{
    mcpTimer=null;if(!dom['mcp-dialog'].open||document.visibilityState!=='visible'||!mcpAllowed())return;
@@ -825,7 +838,7 @@ dom['mcp-dialog'].addEventListener('close',()=>clearMcp(false));
 dom['mcp-select'].addEventListener('click',()=>{if(mcpAllowed()&&dom['mcp-command'].value)dom['mcp-command'].select();});
 dom['mcp-start'].addEventListener('click',()=>{if(mcpView?.phase==='ended')void mcpRequest('native_mcp_start');});
 dom['mcp-refresh'].addEventListener('click',()=>{void mcpRequest('native_mcp_status');});
-dom['mcp-cancel'].addEventListener('click',()=>{if(['waiting','approve','active'].includes(mcpView?.phase))void mcpRequest('native_mcp_cancel');});
+dom['mcp-cancel'].addEventListener('click',()=>{if(['waiting','approve','active'].includes(mcpView?.phase)||!mcpView&&mcpError)void mcpRequest('native_mcp_cancel');});
 dom['mcp-deny'].addEventListener('click',()=>mcpDecision(false));
 dom['mcp-approve'].addEventListener('click',()=>mcpDecision(true));
 dom['sign-out'].addEventListener('click',signOut);
@@ -850,7 +863,8 @@ document.addEventListener('visibilitychange',()=>{
    clearTimeout(pollTimer);pollTimer=null;clearFreshTimer();
    if(serverReading){clearServer();renderWorkspace();}
    clearMcpTimer();
-   if(mcpBusy){mcpEpoch++;mcpBusy=false;mcpView=null;mcpDeadline=0;dom['mcp-command'].value='';dom['mcp-peer'].hidden=true;renderMcp();}
+   if(state.mcpTransport==='windows_pipe')clearMcp(true);
+   else if(mcpBusy){mcpEpoch++;mcpBusy=false;mcpView=null;mcpDeadline=0;dom['mcp-command'].value='';dom['mcp-peer'].hidden=true;renderMcp();}
  }
 });
 function foregroundReturn(){

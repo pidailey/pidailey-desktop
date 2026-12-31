@@ -163,6 +163,19 @@ def _private(p, directory=False):
     return p
 
 
+def _artifact_name_identity(name):
+    # The Windows verifier canonicalizes NTFS aliases case-insensitively.
+    # One actual file cannot satisfy multiple manifest roles through spelling.
+    if not valid_artifact_name(name):
+        raise StoreError("invalid local artifact identity")
+    return name.lower() if sys.platform=="win32" else name
+
+
+def _distinct_artifact_names(names):
+    items=list(names)
+    return len({_artifact_name_identity(n) for n in items})==len(items)
+
+
 def _mkdir_local(path):
     if os.name == "nt":
         from .windows_local import create_private_child
@@ -387,8 +400,8 @@ class LocalWorkspace(base.Engine):
     def _verify_rows(self, rid, sid, attempt, rows):
         if os.name != "nt":
             return super()._verify_rows(rid,sid,attempt,rows)
-        if not rows:
-            raise StoreError("local stage evidence missing")
+        if not rows or not _distinct_artifact_names(r["name"] for r in rows):
+            raise StoreError("local stage evidence missing or ambiguous")
         for r in rows:
             if r["run_id"]!=rid or r["stage_id"]!=sid or r["attempt"]!=attempt:
                 raise StoreError("local stage evidence identity changed")
@@ -422,11 +435,11 @@ class LocalWorkspace(base.Engine):
             result["reference_url"] = run["reference_url"]
         if with_stages:
             result["stages"] = stages
-        # Candidate assignment eligibility, not a paired-agent grant. Only
-        # currently supported Linux external pairing and exact Full human own
-        # run can expose these rows; broker rechecks live status before grant.
+        # Assignment eligibility only, not a paired-agent grant. Candidate
+        # Windows and Linux scoped workers know exact owner/stage metadata;
+        # external transport activation is separately gated by native broker.
         result["agent_actions"] = []
-        if sys.platform.startswith("linux") and self._principal.access == "full" and self._principal.agent_id is None:
+        if (sys.platform.startswith("linux") or sys.platform=="win32") and self._principal.access == "full" and self._principal.agent_id is None:
             allowed = {name.lower() for name in self._w["manual_assignment_policy"]["agents"]}
             result["agent_actions"] = [
                 {"stage_id": s["id"], "agent_id": s["agent"], "attempt": s["attempt"]}
@@ -680,7 +693,7 @@ class _VerifiedAgent(base.ManualAgent):
                 if not isinstance(names,list) or not 1<=len(names)<=base.LIMIT_FILES or any(not valid_artifact_name(n) for n in names):
                     raise StoreError("invalid stage artifact list")
                 pairs.extend((role,n) for n in names)
-            if len(pairs)>base.LIMIT_FILES or len({n for _,n in pairs})!=len(pairs):
+            if len(pairs)>base.LIMIT_FILES or not _distinct_artifact_names(n for _,n in pairs):
                 raise StoreError("stage file limit or duplicate artifact")
             total=0
             for role,name in pairs:

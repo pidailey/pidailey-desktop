@@ -5,6 +5,7 @@
 #[cfg(target_os="linux")]
 mod linux {
     use crate::desktop_mcp_broker::{self, ReadError, ReadOp};
+    use crate::desktop_mcp_socket_recovery::SocketLease;
     use serde_json::Value;
     use std::{fs::{self,DirBuilder,Permissions},io,os::unix::{fs::{DirBuilderExt,FileTypeExt,MetadataExt,PermissionsExt},net::{UnixListener,UnixStream}},os::fd::AsRawFd,
         path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering},thread,time::{Duration,Instant}};
@@ -56,9 +57,10 @@ mod linux {
         Ok(PeerIdentity{process,parent})
     }
 
-    struct SocketIdentity {path:PathBuf,device:u64,inode:u64}
+    struct SocketIdentity {path:PathBuf,device:u64,inode:u64,ctime:i64,ctime_nsec:i64}
     impl SocketIdentity {
-        fn matches(&self)->bool{fs::symlink_metadata(&self.path).is_ok_and(|m|m.file_type().is_socket()&&m.uid()==uid()&&m.dev()==self.device&&m.ino()==self.inode)}
+        fn same_inode(&self,m:&fs::Metadata)->bool{m.file_type().is_socket()&&m.uid()==uid()&&m.nlink()==1&&m.dev()==self.device&&m.ino()==self.inode}
+        fn matches(&self)->bool{fs::symlink_metadata(&self.path).is_ok_and(|m|self.same_inode(&m)&&m.ctime()==self.ctime&&m.ctime_nsec()==self.ctime_nsec)}
         fn unlink(&self)->io::Result<()> {
             if !self.matches(){return Err(denied())}
             fs::remove_file(&self.path)
@@ -68,7 +70,7 @@ mod linux {
 
     /// Owned by native UI action state only. No listener is left at startup;
     /// `PendingExternal` is created only after explicit user chooses Enable.
-    pub struct PendingExternal {listener:UnixListener,socket:SocketIdentity,deadline:Instant}
+    pub struct PendingExternal {listener:UnixListener,socket:SocketIdentity,lease:SocketLease,deadline:Instant}
     impl PendingExternal {
         pub fn bind(app_data:&Path)->io::Result<Self>{
             if !app_data.is_absolute()||app_data.file_name().and_then(|s|s.to_str())!=Some(APP_ID)
@@ -82,19 +84,28 @@ mod linux {
             let path=directory.join(FILE);
             use std::os::unix::ffi::OsStrExt;
             if path.as_os_str().as_bytes().len()>107||path.to_str().is_none_or(|p|p.chars().any(char::is_control)){return Err(denied())}
-            // Never remove or adopt an unknown stale socket/path. Bind refuses
-            // preexisting filesystem entries; no destructive recovery.
+            // Only explicit enable reaches recovery; both modes share a
+            // single persistent inode-checked lease. Unknown/legacy entries
+            // remain untouched and deny bind.
+            let mut lease=SocketLease::acquire(&directory)?;
+            lease.recover()?;
             match fs::symlink_metadata(&path){Err(e)if e.kind()==io::ErrorKind::NotFound=>{},_=>return Err(denied())}
             let listener=UnixListener::bind(&path)?;
             let m=fs::symlink_metadata(&path)?;
             if !m.file_type().is_socket()||m.uid()!=uid(){return Err(denied())}
-            let socket=SocketIdentity{path,device:m.dev(),inode:m.ino()};
+            let mut socket=SocketIdentity{path,device:m.dev(),inode:m.ino(),ctime:m.ctime(),ctime_nsec:m.ctime_nsec()};
+            if !socket.matches(){return Err(denied())}
             fs::set_permissions(&socket.path,Permissions::from_mode(0o600))?;
-            if !socket.matches()||fs::symlink_metadata(&socket.path)?.mode()&0o777!=0o600{return Err(denied())}
+            let m=fs::symlink_metadata(&socket.path)?;
+            if !socket.same_inode(&m)||m.mode()&0o777!=0o600{return Err(denied())}
+            socket.ctime=m.ctime();socket.ctime_nsec=m.ctime_nsec();
+            if !socket.matches(){return Err(denied())}
             listener.set_nonblocking(true)?;
-            Ok(Self{listener,socket,deadline:Instant::now()+ACCEPT_WINDOW})
+            lease.stamp_bound(&socket.path)?;
+            Ok(Self{listener,socket,lease,deadline:Instant::now()+ACCEPT_WINDOW})
         }
         pub fn config_path(&self)->&Path{&self.socket.path}
+        pub(crate) fn endpoint(&self)->io::Result<String>{self.socket.path.to_str().map(str::to_owned).ok_or_else(denied)}
 
         /// Move to dedicated blocking worker. Native UI must show accepted peer
         /// executable+PID and parent executable+PID, and receive explicit
@@ -103,7 +114,7 @@ mod linux {
         /// under auth mutex per call. Native logout sets cancel; no retry.
         pub fn accept_approved<A,F>(self,cancel:&AtomicBool,approve_peer:A,read:F)->io::Result<()>
             where A:FnOnce(&PeerIdentity,Instant)->bool,F:FnMut(ReadOp)->Result<Value,ReadError>{
-            let accepted=self.take_approved(cancel,approve_peer)?;
+            let (accepted,_lease)=self.take_approved(cancel,approve_peer)?;
             desktop_mcp_broker::serve(accepted,cancel,MAX_SESSION,read)
         }
         /// Separate native-selected assigned agent mode. Reuses the exact same
@@ -113,32 +124,70 @@ mod linux {
             grant:crate::desktop_mcp_agent_broker::GrantDescriptor,call:F)->io::Result<()>
             where A:FnOnce(&PeerIdentity,Instant)->bool,
                 F:FnMut(crate::desktop_mcp_agent_broker::AgentRequest)->Result<Value,crate::desktop_mcp_agent_broker::AgentError> {
-            let accepted=self.take_approved(cancel,approve_peer)?;
+            let (accepted,_lease)=self.take_approved(cancel,approve_peer)?;
             crate::desktop_mcp_agent_broker::serve(accepted,cancel,grant,call)
         }
-        fn take_approved<A>(self,cancel:&AtomicBool,approve_peer:A)->io::Result<UnixStream>
+        fn take_approved<A>(self,cancel:&AtomicBool,approve_peer:A)->io::Result<(UnixStream,SocketLease)>
             where A:FnOnce(&PeerIdentity,Instant)->bool {
-            let Self{listener,socket,deadline}=self;
+            // Keep struct whole until accept: its declared drop order is
+            // listener, socket, lease. Early cancel cannot release lease
+            // before the exact old socket is unlinked.
             let accepted=loop{
-                if cancel.load(Ordering::Acquire)||Instant::now()>=deadline{return Err(denied())}
-                match listener.accept(){Ok((stream,_))=>break stream,
+                if cancel.load(Ordering::Acquire)||Instant::now()>=self.deadline{return Err(denied())}
+                match self.listener.accept(){Ok((stream,_))=>break stream,
                     Err(e)if e.kind()==io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(50)),Err(e)=>return Err(e)}
             };
             // Close listener and remove its exact inode immediately. No second
             // peer accepted, even while first native confirmation is pending.
-            drop(listener);socket.unlink()?;drop(socket);
+            let Self{listener,socket,mut lease,deadline:_}=self;
+            drop(listener);let removed=socket.unlink();drop(socket);removed?;lease.clear_absent()?;
             accepted.set_nonblocking(false)?;
             let observed=peer(&accepted)?;
             let confirm_deadline=Instant::now()+CONFIRM_WINDOW;
             if cancel.load(Ordering::Acquire)||!approve_peer(&observed,confirm_deadline)
                 || Instant::now()>=confirm_deadline||cancel.load(Ordering::Acquire)
                 || peer(&accepted)?!=observed{return Err(denied())}
-            Ok(accepted)
+            Ok((accepted,lease))
         }
     }
 }
 #[cfg(target_os="linux")]
 pub use linux::{PendingExternal,PeerIdentity,ProcessIdentity};
+#[cfg(target_os="windows")]
+pub use crate::desktop_mcp_windows::PendingWindowsExternal as PendingExternal;
+
+pub(crate) fn supported()->bool{
+    #[cfg(target_os="linux")] {true}
+    #[cfg(target_os="windows")] {crate::desktop_mcp_windows::release_enabled()}
+    #[cfg(not(any(target_os="linux",target_os="windows")))] {false}
+}
+pub(crate) fn transport()->Option<&'static str>{
+    if !supported(){return None}
+    if cfg!(target_os="windows"){Some("windows_pipe")}else{Some("unix_socket")}
+}
+#[cfg(any(target_os="linux",target_os="windows"))]
+pub(crate) fn bind_native(app:&tauri::AppHandle)->std::io::Result<PendingExternal>{
+    #[cfg(target_os="linux")] {
+        let path=crate::local_runtime_process::prepare_mcp_app_data(app).map_err(std::io::Error::other)?;
+        PendingExternal::bind(&path)
+    }
+    #[cfg(target_os="windows")] {
+        let _=app;
+        PendingExternal::bind_release()
+    }
+}
+pub(crate) fn project_endpoint(view:&mut serde_json::Value,endpoint:&str){
+    if cfg!(target_os="windows"){
+        view["platform"]=serde_json::json!("windows");
+        view["transport"]=serde_json::json!("windows_pipe");
+        view["pipeName"]=serde_json::json!(endpoint);
+    }else if cfg!(target_os="linux"){
+        view["platform"]=serde_json::json!("linux");
+        view["transport"]=serde_json::json!("unix_socket");
+        view["socketPath"]=serde_json::json!(endpoint);
+    }
+}
+
 
 #[cfg(all(test,target_os="linux"))]
 mod tests {
@@ -174,9 +223,11 @@ mod tests {
         let child_id=child.id();let cancel=AtomicBool::new(false);
         let result=listener.accept_approved(&cancel,|peer,_deadline| {
             assert!(!path.exists(),"listener path must be gone before confirmation");
+            assert!(PendingExternal::bind(&app).is_err(),"lease must survive acceptance and peer approval");
             peer.process.pid==child_id&&peer.parent.pid==std::process::id()
         },|op| {
             assert!(matches!(op,crate::desktop_mcp_broker::ReadOp::List));
+            assert!(PendingExternal::bind(&app).is_err(),"lease must survive active read-only or assigned mode");
             Ok(json!({"scope":"local_only","mode":"local","runs":[{"scope":"local_only","mode":"local","runId":"local-a","graph":"short-v7","title":"PRIVATE TITLE"}]}))
         });
         if result.is_err(){let _=child.kill();}let status=child.wait().unwrap();

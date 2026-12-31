@@ -161,6 +161,50 @@ pub fn call(app:&AppHandle,principal:&Value,operation:&str,args:Value)->Result<V
     invoke(&python,resource,&workspace,principal,operation,args)
 }
 
+// Only an independently validated existing account workspace can pair a
+// Windows agent. No root creation, backend mutation, grant, or auto pairing.
+// Caller must also enforce the separate external transport verification gate.
+fn existing_account_probe(reply:&Value)->bool{
+    reply.as_object().is_some_and(|fields|fields.len()==4)
+      &&reply.get("scope").and_then(Value::as_str)==Some("local_only")
+      &&reply.get("mode").and_then(Value::as_str)==Some("local")
+      &&reply.get("initialized").and_then(Value::as_bool)==Some(true)
+      &&reply.get("runs").is_some_and(Value::is_array)
+}
+pub(crate) fn agent_available(app:&AppHandle,principal:&Value)->bool{
+    let probe=||->Result<bool,&'static str>{
+        // Native derives the Windows account workspace from the independently
+        // verified Principal. The human worker separately validates Known
+        // Folder, protected ACL, fixed NTFS, schema and account binding.
+        let python=verified_python(app)?;
+        let entry=app.path().resolve("local-runtime/agent_runtime_entry.py",BaseDirectory::Resource).map_err(|_|ERROR)?;
+        let resource=entry.parent().ok_or(ERROR)?;
+        verify_dir(resource,RUNTIME_PIN,None,RUNTIME_PIN.lines().count())?;
+        let expected=resource.canonicalize().map_err(|_|ERROR)?.join("agent_runtime_entry.py");
+        if entry.canonicalize().map_err(|_|ERROR)?!=expected||!fs::symlink_metadata(&entry).is_ok_and(|m|m.is_file()&&normal(&m)){
+            return Err(ERROR);
+        }
+        let path=workspace(app,principal)?;
+        let reply=invoke(&python,resource,&path,principal,"list_runs",json!({}))?;
+        Ok(existing_account_probe(&reply))
+    };
+    probe().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod agent_availability_tests {
+    use super::*;
+    #[test]
+    fn existing_account_probe_requires_exact_success(){
+        let ready=json!({"scope":"local_only","mode":"local","initialized":true,"runs":[]});
+        assert!(existing_account_probe(&ready));
+        for (key,value) in [("scope",json!("cloud")),("mode",json!("server")),("initialized",json!(false)),("runs",json!({}))]{
+            let mut bad=ready.clone();bad[key]=value;assert!(!existing_account_probe(&bad));
+        }
+        let mut extra=ready;extra["grant"]=json!(true);assert!(!existing_account_probe(&extra));
+    }
+}
+
 // Native peer broker only. No renderer actor/path/authority inputs or generic
 // script selection. Existing workspace validation is independently required by
 // the worker; an agent call never probes or initializes a missing workspace.
@@ -174,4 +218,16 @@ pub(crate) fn call_agent(app:&AppHandle,principal:&Value,grant:&Value,expected_r
     let input=crate::local_runtime_process::agent_envelope(&workspace,principal,grant,expected_revision,operation,args)?;
     let result=invoke_fixed(&python,resource,WorkerEntry::AssignedAgent,input,REVIEW_WAIT)?;
     crate::local_runtime_process::validate_agent_reply(result,grant,expected_revision,operation)
+}
+
+/// Isolated test-only fixture interpreter. Same exact source-pinned bundle
+/// hash+size+member verifier as production native runtime, not PATH discovery.
+#[cfg(test)]
+pub(crate) fn verified_test_python(candidate:&Path)->Result<(PathBuf,PathBuf),&'static str>{
+    let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("windows-python");
+    let expected=root.join("python.exe");
+    if !candidate.is_absolute()||candidate.canonicalize().map_err(|_|ERROR)?!=expected.canonicalize().map_err(|_|ERROR)?{return Err(ERROR)}
+    if !fs::symlink_metadata(candidate).is_ok_and(|m|m.is_file()&&normal(&m)){return Err(ERROR)}
+    verify_dir(&root,PYTHON_PIN,Some(PYTHON_SIZES),34)?;
+    Ok((expected,windows_directory()?))
 }

@@ -9,6 +9,9 @@ def main():
             broker = BrokerClient.from_inherited()
         elif len(sys.argv) == 3 and sys.argv[1] == "--socket":
             broker = BrokerClient.from_approved_path(sys.argv[2])
+        elif len(sys.argv) == 3 and sys.argv[1] == "--pipe" and sys.platform == "win32":
+            from .windows_pipe_candidate import connect_approved_pipe
+            broker = BrokerClient(connect_approved_pipe(sys.argv[2]))
         else:
             raise Unavailable()
     except Unavailable:

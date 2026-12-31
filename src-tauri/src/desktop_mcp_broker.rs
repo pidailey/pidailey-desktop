@@ -275,7 +275,7 @@ mod connected {
 }
 #[cfg(unix)]
 pub use connected::{launch_approved_connected, serve};
-pub fn supported() -> bool { cfg!(target_os = "linux") }
+pub fn supported() -> bool { crate::desktop_mcp_external::supported() }
 
 #[cfg(test)]
 mod tests {
@@ -363,4 +363,24 @@ mod tests {
         let mut buf=[0;1];assert_eq!(b.read(&mut buf).unwrap(),0);
         worker.join().unwrap();
     }
+}
+
+// Gated Windows transport. Reuses exactly the existing private parser/
+// projection; no activation or public/native renderer endpoint.
+#[cfg(target_os="windows")]
+pub(crate) fn serve_windows<F>(pipe:crate::desktop_mcp_windows::Pipe,cancel:&std::sync::atomic::AtomicBool,mut read:F)->std::io::Result<()>
+where F:FnMut(ReadOp)->Result<Value,ReadError>{
+    use std::{io,time::{Instant,Duration}};
+    let deadline=Instant::now()+Duration::from_secs(900);let mut seq=0u64;
+    while pipe.permitted(cancel,deadline){
+        let data=match pipe.frame(cancel,deadline){Ok(v)=>v,Err(e) if matches!(e.kind(),io::ErrorKind::UnexpectedEof|io::ErrorKind::ConnectionReset|io::ErrorKind::TimedOut)=>break,Err(e)=>return Err(e)};
+        seq=seq.checked_add(1).ok_or_else(||io::Error::other("local MCP unavailable"))?;
+        let op=parse_request(&data,seq).map_err(|_|io::Error::other("local MCP unavailable"))?;
+        if !pipe.permitted(cancel,deadline){break}
+        let result=read(op.clone());if !pipe.permitted(cancel,deadline){break}
+        let (value,end)=match result{Ok(v)=>(project(&op,&v).ok(),false),Err(ReadError::Unavailable)=>(None,false),Err(ReadError::SessionEnded)=>(None,true)};
+        let reply=match value{Some(v)=>json!({"v":VERSION,"seq":seq,"ok":true,"data":v}),None=>json!({"v":VERSION,"seq":seq,"ok":false})};
+        pipe.respond(cancel,deadline,&serde_json::to_vec(&reply).map_err(|_|io::Error::other("local MCP unavailable"))?)?;
+        if end{break}
+    }Ok(())
 }

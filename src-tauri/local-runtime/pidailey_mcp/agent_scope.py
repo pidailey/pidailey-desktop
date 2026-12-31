@@ -19,7 +19,7 @@ from functools import wraps
 from . import artifacts as a
 from . import workflow_engine as base
 from .local_runtime import (ACCOUNT,INSTANCE,MAX_REVISION,LocalWorkspace,Principal,
-                            _principal,_positive,_private)
+                            _principal,_positive,_private,_distinct_artifact_names)
 from .store import RUN,IDENT,SCOPE,StoreError,_valid
 
 MAX_GRANT_SECONDS=900
@@ -129,7 +129,7 @@ class _ScopedEngine(LocalWorkspace):
             os.close(descriptor)
 
     def _verify_rows(self,rid,sid,attempt,rows):
-        if not rows or len(rows)>base.LIMIT_FILES or sum(r["size"] for r in rows)>base.LIMIT_BYTES:
+        if not rows or len(rows)>base.LIMIT_FILES or sum(r["size"] for r in rows)>base.LIMIT_BYTES or not _distinct_artifact_names(r["name"] for r in rows):
             raise StoreError(ERROR)
         for r in rows:
             if (r["run_id"],r["stage_id"],r["attempt"])!=(rid,sid,attempt):
@@ -322,7 +322,7 @@ class ScopedAgentLifecycle:
                 if type(names) is not list or not 1<=len(names)<=base.LIMIT_FILES or any(not a.valid_artifact_name(n) for n in names):
                     raise StoreError(ERROR)
                 pairs.extend((role,n) for n in names)
-            if len(pairs)>base.LIMIT_FILES or len({n for _,n in pairs})!=len(pairs):raise StoreError(ERROR)
+            if len(pairs)>base.LIMIT_FILES or not _distinct_artifact_names(n for _,n in pairs):raise StoreError(ERROR)
             total=0
             for role,name in pairs:
                 m=e._verify_scoped_file(g.run_id,g.stage_id,g.attempt,name)

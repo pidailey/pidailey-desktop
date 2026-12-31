@@ -20,7 +20,7 @@ import time
 
 from . import artifacts as a
 from . import workflow_engine as base
-from .local_runtime import LocalWorkspace, INSTANCE, MAX_REVISION, _private
+from .local_runtime import LocalWorkspace, INSTANCE, MAX_REVISION, _private, _artifact_name_identity, _distinct_artifact_names
 from .store import IDENT, RUN, SCOPE, StoreError, _valid
 
 TOTAL_REVIEW_SECONDS = 25
@@ -64,7 +64,7 @@ def _manifest(rows, rid, source):
         result.append({"source":source,"stageId":row["stage_id"],"attempt":row["attempt"],
                        "role":role,"artifactName":name,"sha256":digest,"sizeBytes":size})
     result.sort(key=lambda r:(r["stageId"],r["attempt"],r["role"],r["artifactName"]))
-    if len(result)>MAX_MANIFEST_FILES or len({(r["stageId"],r["attempt"],r["artifactName"]) for r in result})!=len(result):
+    if len(result)>MAX_MANIFEST_FILES or len({(r["stageId"],r["attempt"],_artifact_name_identity(r["artifactName"])) for r in result})!=len(result):
         raise StoreError(ERROR)
     return result
 
@@ -170,7 +170,8 @@ class HumanReview(LocalWorkspace):
     def _verify_rows(self,rid,sid,attempt,rows):
         if (not rows or len(rows)>base.LIMIT_FILES
                 or any(type(r["size"]) is not int or not 0<r["size"]<=a.MAX_ARTIFACT_BYTES for r in rows)
-                or sum(r["size"] for r in rows)>base.LIMIT_BYTES):
+                or sum(r["size"] for r in rows)>base.LIMIT_BYTES
+                or not _distinct_artifact_names(r["name"] for r in rows)):
             raise StoreError(ERROR)
         for row in rows:
             if (row["run_id"],row["stage_id"],row["attempt"])!=(rid,sid,attempt):

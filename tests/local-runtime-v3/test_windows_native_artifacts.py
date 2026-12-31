@@ -95,6 +95,10 @@ class WindowsNativeArtifacts(unittest.TestCase):
         self.assertRaises(StoreError,stranger.submit,self.run["run_id"],"01-autoclip",{"final_video":["result.mp4"]},
                           expected_attempt=1,expected_graph="clip-v9",expected_run_instance=self.run["run_instance"])
         self.assertEqual(self.artifacts_count(),0)
+        before=self.state()
+        self.assertRaises(StoreError,self.submit,"01-AUTOCLIP.MD")
+        self.assertEqual(self.artifacts_count(),0)
+        self.assertEqual(self.state(),before)
         result=self.submit()
         self.assertEqual(result["validation"],"manifest_only")
         self.assertFalse(result["cloud_completed"])

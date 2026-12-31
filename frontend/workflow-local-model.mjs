@@ -249,11 +249,11 @@ export function pendingPairing(raw) {
  return code&&expiresIn?{code,expiresIn}:null;
 }
 export function unavailableState(){
- return {connected:false,authenticated:false,workspaceAccess:false,authPending:false,pairing:null,savedSessionAvailable:false,sessionRemembered:false,sessionVaultAvailable:false,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,localReason:'The native workspace connection is unavailable. Reopen Pidailey or refresh.',serverStatus:'unknown',serverRuns:null,runs:[]};
+ return {connected:false,authenticated:false,workspaceAccess:false,authPending:false,pairing:null,savedSessionAvailable:false,sessionRemembered:false,sessionVaultAvailable:false,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,localReason:'The native workspace connection is unavailable. Reopen Pidailey or refresh.',serverStatus:'unknown',serverRuns:null,runs:[]};
 }
 export function normalizeState(raw) {
   if(!raw||typeof raw!=='object'||typeof raw.authenticated!=='boolean')return unavailableState();
-  if(raw.authenticated!==true)return {connected:true,authenticated:false,workspaceAccess:false,authPending:raw.authPending===true,pairing:raw.authPending===true?pendingPairing(raw):null,savedSessionAvailable:raw.authPending!==true&&raw.savedSessionAvailable===true,sessionRemembered:false,sessionVaultAvailable:false,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,localReason:'Sign in to access your local workspace.',serverStatus:'unknown',serverRuns:null,runs:[]};
+  if(raw.authenticated!==true)return {connected:true,authenticated:false,workspaceAccess:false,authPending:raw.authPending===true,pairing:raw.authPending===true?pendingPairing(raw):null,savedSessionAvailable:raw.authPending!==true&&raw.savedSessionAvailable===true,sessionRemembered:false,sessionVaultAvailable:false,sessionGeneration:null,freshForSeconds:null,account:null,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,localReason:'Sign in to access your local workspace.',serverStatus:'unknown',serverRuns:null,runs:[]};
   const displayName=cleanText(raw.account?.displayName,254);
   const role=cleanText(raw.account?.role,40);
   const status=raw.account?.status;
@@ -263,12 +263,18 @@ export function normalizeState(raw) {
   const workspaceAccess=raw.workspaceAccess===true&&status==='approved'&&['Full access','Read only'].includes(role);
   const account={displayName,role,status};
   const common={connected:true,authenticated:true,workspaceAccess,authPending:false,pairing:null,savedSessionAvailable:false,sessionVaultAvailable:raw.sessionVaultAvailable===true,sessionRemembered:raw.sessionVaultAvailable===true&&raw.sessionRemembered===true,sessionGeneration,freshForSeconds,account};
-  if(!workspaceAccess)return {...common,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,localReason:'Workflow access is not available for this account.',serverStatus:'unknown',serverRuns:null,runs:[]};
+  if(!workspaceAccess)return {...common,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,localReason:'Workflow access is not available for this account.',serverStatus:'unknown',serverRuns:null,runs:[]};
   const full=role==='Full access';
+  // Older verified Linux bridge only supplied the capability booleans.
+  // Windows never inherits that compatibility route: it requires its own
+  // exact transport projection and explicit native capability.
+  const mcpTransport=raw.mcpTransport===undefined?(raw.mcpAvailable===true||raw.agentMcpAvailable===true?'unix_socket':null):
+     ['unix_socket','windows_pipe'].includes(raw.mcpTransport)?raw.mcpTransport:null;
+
   const localAvailable=raw.localAvailable===true;
   const serverStatus=['online','offline','unknown'].includes(raw.serverStatus)?raw.serverStatus:'unknown';
   const knownReasons=['Local execution is unavailable on this OS until its workspace isolation is verified.','The private local runtime or workspace is unavailable.'];
-  const noLocal={...common,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,localReason:knownReasons.includes(raw.localReason)?raw.localReason:'Local execution is not available for this session.',serverStatus,serverRuns:null,runs:[]};
+  const noLocal={...common,localAvailable:false,canCreate:false,cliAvailable:false,mcpAvailable:false,agentMcpAvailable:false,mcpTransport:null,localReason:knownReasons.includes(raw.localReason)?raw.localReason:'Local execution is not available for this session.',serverStatus,serverRuns:null,runs:[]};
   const invalidLocal={...noLocal,localReason:'The local run data could not be verified.'};
   const seen=new Set(),runs=[];
   if(!localAvailable)return noLocal;
@@ -282,34 +288,73 @@ export function normalizeState(raw) {
     const validRevision=Number.isSafeInteger(item.revision)&&item.revision>0;
     if(!validInstance||!validRevision)return invalidLocal;
     const reviewActions=full&&item.canReview===true?normalizeReviewActions(item.reviewActions,item.graph):[];
-    const agentActions=full&&raw.agentMcpAvailable===true?normalizeAgentActions(item.agentActions,item.graph):[];
+    const agentActions=full&&mcpTransport!==null&&raw.agentMcpAvailable===true?normalizeAgentActions(item.agentActions,item.graph):[];
     runs.push({runId:item.runId,graph:item.graph,runType:item.runType,title:item.title,status:item.status,runInstance:item.runInstance,revision:item.revision,canDelete:full&&item.canDelete===true,reviewActions,agentActions});
   }
-  return {...common,localAvailable:true,canCreate:full&&raw.canCreate===true,cliAvailable:raw.cliAvailable===true,mcpAvailable:raw.mcpAvailable===true,agentMcpAvailable:full&&raw.agentMcpAvailable===true,localReason:'',serverStatus,serverRuns:null,runs};
+  return {...common,localAvailable:true,canCreate:full&&raw.canCreate===true,cliAvailable:raw.cliAvailable===true,mcpAvailable:mcpTransport!==null&&raw.mcpAvailable===true,agentMcpAvailable:full&&mcpTransport!==null&&raw.agentMcpAvailable===true,mcpTransport,localReason:'',serverStatus,serverRuns:null,runs};
 }
 export function buildDeleteRequest(run){
  if(!run?.canDelete||typeof run.runId!=='string'||!localId.test(run.runId)||!Object.hasOwn(GRAPHS,run.graph)||typeof run.runInstance!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(run.runInstance)||!Number.isSafeInteger(run.revision)||run.revision<1)return null;
  return {runId:run.runId,graph:run.graph,runInstance:run.runInstance,expectedRevision:run.revision};
 }
-export function normalizeMcpState(raw){
- if(!raw||typeof raw!=='object'||!['waiting','approve','active','ended'].includes(raw.phase))return null;
+const WINDOWS_PIPE_PREFIX=String.raw`\\.\pipe\Pidailey.MCP.`;
+function validWindowsPipe(value){
+ return typeof value==='string'&&value.startsWith(WINDOWS_PIPE_PREFIX)&&/^[0-9a-f]{32}$/.test(value.slice(WINDOWS_PIPE_PREFIX.length));
+}
+function windowsExecutablePath(value){
+ if(!cleanText(value,1024))return false;
+ // Permit the normal local drive spelling and its extended-length form.
+ // Remote UNC, relative names, traversal and executable arguments are not
+ // a valid display identity for this local transport.
+ const local=value.startsWith('\\\\?\\')?value.slice(4):value;
+ if(!/^[A-Za-z]:\\/.test(local))return false;
+ const parts=local.slice(3).split('\\');
+ return parts.length>0&&parts.every(p=>p&&p!=='.'&&p!=='..'&&!/[\x00-\x1f\x7f<>:"/|?*]/.test(p));
+}
+function transportMatches(raw,transport,legacyAllowed=false){
+ if(transport==='windows_pipe')return raw?.platform==='windows'&&raw.transport==='windows_pipe';
+ if(transport!=='unix_socket')return false;
+ return raw?.platform==='linux'&&raw.transport==='unix_socket'||
+   legacyAllowed&&raw?.platform===undefined&&raw?.transport===undefined;
+}
+export function normalizeMcpState(raw,expectedTransport='unix_socket',companion='read'){
+ if(!raw||typeof raw!=='object'||!['waiting','approve','active','ended'].includes(raw.phase)||!['read','agent'].includes(companion)||
+    !['unix_socket','windows_pipe'].includes(expectedTransport))return null;
  const phase=raw.phase;
  const attemptId=typeof raw.attemptId==='string'&&/^[a-zA-Z0-9_-]{1,128}$/.test(raw.attemptId)?raw.attemptId:null;
- if(phase!=='ended'&&!attemptId)return null;
+ if(phase!=='ended'&&(!attemptId||!transportMatches(raw,expectedTransport,true)))return null;
+ const windows=expectedTransport==='windows_pipe';
  const maxExpiry=phase==='waiting'?90:phase==='approve'?30:phase==='active'?900:0;
  const expiresIn=Number.isSafeInteger(raw.expiresIn)&&raw.expiresIn>0&&raw.expiresIn<=maxExpiry?raw.expiresIn:null;
- if((phase==='waiting'||phase==='approve')&&expiresIn===null)return null;
- // This string only prints a fixed command. Permit an exact safe POSIX
- // socket pathname; never form a copyable shell command from arbitrary text.
- const path=typeof raw.socketPath==='string'&&new TextEncoder().encode(raw.socketPath).length<=107&&raw.socketPath.startsWith('/')&&cleanText(raw.socketPath,107)&&!raw.socketPath.split('/').slice(1).some(p=>!p||p==='.'||p==='..')?raw.socketPath:null;
- const shellSafe=path&&/^\/[a-zA-Z0-9_./-]+$/.test(path);
- // Native unlinks the one-shot listening pathname as soon as a peer connects.
- const showConfig=path&&phase==='waiting';
+ if((phase==='waiting'||phase==='approve'||windows&&phase==='active')&&expiresIn===null)return null;
+ const executable=companion==='agent'?'pidailey-local-agent-mcp':'pidailey-local-mcp';
+ // Windows pipe names are one fixed local namespace only. No UNC endpoints,
+ // arbitrary command interpolation, pipe search or discovery. Never display
+ // a shell command on Windows; a JSON client config safely escapes slashes.
+ let command=null,commandKind=null;
+ if(phase!=='ended'){
+   if(windows){
+     if(raw.socketPath!==undefined&&raw.socketPath!==null)return null;
+     if(raw.pipeName!==undefined&&raw.pipeName!==null&&!validWindowsPipe(raw.pipeName))return null;
+     if(phase==='waiting'){
+       if(!validWindowsPipe(raw.pipeName))return null;
+       command=JSON.stringify({command:executable,args:['--pipe',raw.pipeName]});commandKind='config';
+     }
+   }else{
+     if(raw.pipeName!==undefined&&raw.pipeName!==null)return null;
+     // Preserve the old Unix fixed companion command/config behavior.
+     const path=typeof raw.socketPath==='string'&&new TextEncoder().encode(raw.socketPath).length<=107&&raw.socketPath.startsWith('/')&&cleanText(raw.socketPath,107)&&!raw.socketPath.split('/').slice(1).some(p=>!p||p==='.'||p==='..')?raw.socketPath:null;
+     const shellSafe=path&&/^\/[a-zA-Z0-9_./-]+$/.test(path);
+     if(path&&phase==='waiting'){command=shellSafe?executable+' --socket '+path:JSON.stringify({command:executable,args:['--socket',path]});commandKind=shellSafe?'command':'config';}
+   }
+ }
  const p=raw.peer;
- const peer=p&&Number.isSafeInteger(p.pid)&&p.pid>0&&p.pid<=2147483647&&Number.isSafeInteger(p.parentPid)&&p.parentPid>0&&p.parentPid<=2147483647&&cleanText(p.executable,1024)&&cleanText(p.parentExecutable,1024)
+ const maxPid=windows?4294967295:2147483647;
+ const peer=p&&Number.isSafeInteger(p.pid)&&p.pid>0&&p.pid<=maxPid&&Number.isSafeInteger(p.parentPid)&&p.parentPid>0&&p.parentPid<=maxPid&&cleanText(p.executable,1024)&&cleanText(p.parentExecutable,1024)&&
+   (!windows||windowsExecutablePath(p.executable)&&windowsExecutablePath(p.parentExecutable))
    ?{pid:p.pid,executable:p.executable,parentPid:p.parentPid,parentExecutable:p.parentExecutable}:null;
  if(phase==='approve'&&!peer)return null;
- return {phase,attemptId,expiresIn,decisionPending:phase==='approve'&&raw.decisionPending===true,peer:phase==='approve'||phase==='active'?peer:null,command:showConfig?(shellSafe?'pidailey-local-mcp --socket '+path:JSON.stringify({command:'pidailey-local-mcp',args:['--socket',path]})):null,commandKind:showConfig?(shellSafe?'command':'config'):null};
+ return {phase,attemptId,expiresIn,transport:expectedTransport,decisionPending:phase==='approve'&&raw.decisionPending===true,peer:phase==='approve'||phase==='active'?peer:null,command,commandKind};
 }
 export function buildMcpDecision(view,approve){
  if(view?.phase!=='approve'||view.decisionPending||!view.peer||typeof view.attemptId!=='string'||!/^[a-zA-Z0-9_-]{1,128}$/.test(view.attemptId)||typeof approve!=='boolean')return null;
@@ -405,17 +450,23 @@ function agentTargetFrom(raw){
  return {runId:raw.runId,graph:raw.graph,runInstance:raw.runInstance,expectedRevision:raw.revision,stageId:raw.stageId,agentId:raw.agentId,attempt:raw.attempt};
 }
 function agentMatch(target,expected){return !expected||!!target&&Object.entries(expected).every(([k,v])=>target[k]===v);}
-export function normalizeAgentPair(raw,expected=null){
- if(!raw||typeof raw!=='object')return null;
+export function normalizeAgentPair(raw,expected=null,expectedTransport='unix_socket'){
+ if(!raw||typeof raw!=='object'||!['unix_socket','windows_pipe'].includes(expectedTransport))return null;
  const phase=raw.phase??'confirmScope';
  if(phase==='ended')return {phase,attemptId:null,target:null};
  if(phase==='confirmScope'){
    const s=raw.phase?raw.selection:raw;
+   if(raw.pipeName!==undefined||raw.socketPath!==undefined)return null;
+   // Scope review can be transport-neutral. If native echoes transport on
+   // this phase it must agree with the fresh verified workspace capability.
+   if(raw.platform!==undefined||raw.transport!==undefined){if(!transportMatches(raw,expectedTransport))return null;}
+   if(s?.platform!==undefined||s?.transport!==undefined){if(!transportMatches(s,expectedTransport))return null;}
+   if(s?.pipeName!==undefined||s?.socketPath!==undefined)return null;
    const target=agentTargetFrom(s);
    if(!target||!agentMatch(target,expected)||s.scope!=='assigned_local_agent'||s.canReadTask!==true||s.canClaim!==true||s.canUpdateProgress!==true||
       s.canSubmitManifest!==true||s.canApprove!==false||s.canPublish!==false||typeof s.confirmationId!=='string'||!/^[a-f0-9]{32}$/.test(s.confirmationId)||
       !Number.isSafeInteger(s.expiresIn)||s.expiresIn<1||s.expiresIn>60)return null;
-   return {phase,target,confirmationId:s.confirmationId,expiresIn:s.expiresIn,attemptId:null};
+   return {phase,target,confirmationId:s.confirmationId,expiresIn:s.expiresIn,attemptId:null,transport:expectedTransport};
  }
  if(!['waiting','approvePeer','active'].includes(phase)||raw.scope?.mode!=='assigned_agent')return null;
  const target=agentTargetFrom(raw.scope);
@@ -424,11 +475,9 @@ export function normalizeAgentPair(raw,expected=null){
     !Number.isSafeInteger(raw.expiresIn)||raw.expiresIn<1||raw.expiresIn>(phase==='waiting'?90:phase==='approvePeer'?30:900))return null;
  // Reuse the independent read-only MCP path/peer validation. Only the
  // dedicated fixed companion executable differs; never execute either.
- const view=normalizeMcpState({...raw,phase:phase==='approvePeer'?'approve':phase});
+ const view=normalizeMcpState({...raw,phase:phase==='approvePeer'?'approve':phase},expectedTransport,'agent');
  if(!view||(phase==='waiting'&&!view.command))return null;
- const command=view.commandKind==='config'?JSON.stringify({command:'pidailey-local-agent-mcp',args:['--socket',raw.socketPath]}):
-   view.command?view.command.replace(/^pidailey-local-mcp /,'pidailey-local-agent-mcp '):null;
- return {phase,target,attemptId:raw.attemptId,confirmationId:null,expiresIn:raw.expiresIn,peer:view.peer,decisionPending:view.decisionPending,command,commandKind:view.commandKind};
+ return {phase,target,attemptId:raw.attemptId,confirmationId:null,expiresIn:raw.expiresIn,transport:expectedTransport,peer:view.peer,decisionPending:view.decisionPending,command:view.command,commandKind:view.commandKind};
 }
 export function buildAgentPairDecision(view,approve){
  if(!view||typeof approve!=='boolean')return null;

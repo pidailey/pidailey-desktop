@@ -71,7 +71,31 @@ test('native chrome and terminal cannot enlarge the remote WebView trust boundar
   const mcpExternal=resolve(root,"src-tauri/src/desktop_mcp_external.rs");
   const externalProduction=readFileSync(mcpExternal,'utf8').split('#[cfg(all(test,')[0];
   assert.doesNotMatch(externalProduction,/\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
-  for (const other of rust.filter(p => ![terminal,sdkManager,runtime,sdkHandoff,windowsRuntime,windowsSdk,mcpBroker,mcpExternal].includes(p))) {
+  // New recovery and Windows pipe code do not launch child processes in
+  // production. Exact disposable test fixtures alone may spawn the current
+  // test executable or the source-pinned bundled Python.
+  const recovery=resolve(root,"src-tauri/src/desktop_mcp_socket_recovery.rs");
+  const recoverySrc=readFileSync(recovery,'utf8');
+  const recoveryCut=recoverySrc.indexOf('#[cfg(test)] mod tests');
+  assert.ok(recoveryCut>0);
+  assert.doesNotMatch(recoverySrc.slice(0,recoveryCut),/\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
+  const recoveryFixture=recoverySrc.slice(recoveryCut);
+  assert.equal((recoveryFixture.match(/\bCommand::new\(/g)??[]).length,1);
+  assert.match(recoveryFixture,/Command::new\(std::env::current_exe\(\)\.unwrap\(\)\)/);
+  assert.match(recoveryFixture,/"--ignored","--exact","desktop_mcp_socket_recovery::linux::tests::crash_child"/);
+  const windowsMcp=resolve(root,"src-tauri/src/desktop_mcp_windows.rs");
+  const windowsMcpSrc=readFileSync(windowsMcp,'utf8');
+  const windowsMcpCut=windowsMcpSrc.indexOf('#[cfg(test)]\nfn connect_fixture');
+  assert.ok(windowsMcpCut>0);
+  assert.doesNotMatch(windowsMcpSrc.slice(0,windowsMcpCut),/\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
+  const windowsFixtures=windowsMcpSrc.slice(windowsMcpCut);
+  assert.equal((windowsFixtures.match(/\bCommand::new\(/g)??[]).length,3);
+  assert.equal((windowsFixtures.match(/Command::new\(std::env::current_exe\(\)\.unwrap\(\)\)/g)??[]).length,2);
+  assert.match(windowsFixtures,/#\[test\]\s*#\[ignore="requires explicit trusted local Windows Python test interpreter"\]\s*fn windows_actual_python_companion_both_modes/);
+  assert.match(windowsFixtures,/verified_test_python\(&candidate\)/);
+  assert.match(windowsFixtures,/Command::new\(&python\)\s*\.arg\("-I"\)\.arg\("-B"\)/);
+  assert.match(windowsFixtures,/\.env_clear\(\)\.env\("SystemRoot",&windows\)\.env\("WINDIR",&windows\)/);
+  for (const other of rust.filter(p => ![terminal,sdkManager,runtime,sdkHandoff,windowsRuntime,windowsSdk,mcpBroker,mcpExternal,recovery,windowsMcp].includes(p))) {
     assert.doesNotMatch(readFileSync(other, 'utf8'), /\b(?:Command\s*::\s*new|CreateProcessW|ShellExecute(?:W|ExW)?)\s*\(/);
   }
   for (const page of filesUnder(join(root,'frontend')).filter(p => /\.(?:html|js|mjs|css)$/.test(p))) {

@@ -4,17 +4,19 @@
 //! auth lock, plus cross-mode exclusion with default read-only MCP.
 use crate::{desktop_auth::VerifiedPrincipal,local_agent_grant::{AgentSelection,PreparedAgentGrant,ConfirmedAgentGrant},desktop_mcp_agent_broker::{AgentRequest,AgentError}};
 use serde_json::{json,Value};
-use std::{sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant}};
 const ERROR:&str="Assigned local agent pairing unavailable.";
-#[derive(Clone,Default)]pub struct AgentPairState{inner:Arc<Mutex<State>>}
+#[derive(Clone,Default)]pub struct AgentPairState{inner:Arc<Mutex<State>>,cancel_epoch:Arc<AtomicU64>}
 #[derive(Default)]struct State{prepared:Option<PreparedAgentGrant>,pair:Option<Pair>,starting:bool}
 struct Pair{id:String,phase:&'static str,socket:String,deadline:Instant,scope:Value,peer:Option<Value>,decision:Option<bool>,cancel:Arc<AtomicBool>,worker_live:bool}
 impl AgentPairState{
-    pub fn cancel(&self){if let Ok(mut state)=self.inner.lock(){state.prepared=None;state.starting=false;if let Some(pair)=state.pair.as_mut(){pair.cancel.store(true,Ordering::Release);pair.phase="ended";pair.peer=None;pair.decision=None;}}}
+    pub(crate) fn ticket(&self)->Result<u64,&'static str>{let epoch=self.cancel_epoch.load(Ordering::Acquire);if epoch==u64::MAX{Err(ERROR)}else{Ok(epoch)}}
+    pub(crate) fn current(&self,ticket:u64)->bool{self.ticket().ok()==Some(ticket)}
+    pub fn cancel(&self){let _=self.cancel_epoch.fetch_update(Ordering::AcqRel,Ordering::Acquire,|epoch|Some(epoch.saturating_add(1)));if let Ok(mut state)=self.inner.lock(){state.prepared=None;state.starting=false;if let Some(pair)=state.pair.as_mut(){pair.cancel.store(true,Ordering::Release);pair.phase="ended";pair.peer=None;pair.decision=None;}}}
     pub fn busy(&self)->bool{self.inner.lock().map(|s|s.starting||s.prepared.as_ref().is_some_and(|p|p.view().is_ok())||s.pair.as_ref().is_some_and(|p|p.worker_live)).unwrap_or(true)}
-    pub fn prepare(&self,selection:AgentSelection,principal:&VerifiedPrincipal,status:&Value)->Result<Value,&'static str>{
+    pub fn prepare(&self,ticket:u64,selection:AgentSelection,principal:&VerifiedPrincipal,status:&Value)->Result<Value,&'static str>{
         let mut state=self.inner.lock().map_err(|_|ERROR)?;
-        if state.starting||state.pair.as_ref().is_some_and(|p|p.worker_live)||state.prepared.as_ref().is_some_and(|p|p.view().is_ok()){return Err(ERROR)}
+        if !self.current(ticket)||state.starting||state.pair.as_ref().is_some_and(|p|p.worker_live)||state.prepared.as_ref().is_some_and(|p|p.view().is_ok()){return Err(ERROR)}
         if let Some(old)=state.pair.take(){old.cancel.store(true,Ordering::Release)}
         let prepared=PreparedAgentGrant::prepare(selection,principal,status)?;let view=prepared.view()?;state.prepared=Some(prepared);Ok(view)
     }
@@ -33,11 +35,12 @@ impl AgentPairState{
         if let Some(prepared)=state.prepared.as_ref(){if let Ok(view)=prepared.view(){return Ok(json!({"phase":"confirmScope","selection":view}))}}
         let Some(pair)=state.pair.as_ref()else{return Ok(json!({"phase":"ended"}))};
         if pair.phase=="ended"||pair.cancel.load(Ordering::Acquire)||Instant::now()>=pair.deadline{return Ok(json!({"phase":"ended","attemptId":pair.id}))}
-        Ok(json!({"phase":pair.phase,"attemptId":pair.id,"socketPath":pair.socket,"scope":pair.scope,"peer":pair.peer,"decisionPending":pair.decision.is_some(),"expiresIn":pair.deadline.saturating_duration_since(Instant::now()).as_secs().saturating_add(1)}))
+        let mut view=json!({"phase":pair.phase,"attemptId":pair.id,"scope":pair.scope,"peer":pair.peer,"decisionPending":pair.decision.is_some(),"expiresIn":pair.deadline.saturating_duration_since(Instant::now()).as_secs().saturating_add(1)});
+        crate::desktop_mcp_external::project_endpoint(&mut view,&pair.socket);Ok(view)
     }
     pub fn decide_peer(&self,id:&str,approve:bool)->Result<Value,&'static str>{let mut state=self.inner.lock().map_err(|_|ERROR)?;let p=state.pair.as_mut().filter(|p|p.id==id&&p.phase=="approvePeer"&&p.peer.is_some()&&p.decision.is_none()&&!p.cancel.load(Ordering::Acquire)&&Instant::now()<p.deadline).ok_or(ERROR)?;p.decision=Some(approve);if !approve{p.cancel.store(true,Ordering::Release);p.phase="ended";p.peer=None;}drop(state);self.snapshot()}
     fn end_if(&self,id:&str){if let Ok(mut state)=self.inner.lock(){if let Some(p)=state.pair.as_mut().filter(|p|p.id==id){p.cancel.store(true,Ordering::Release);p.phase="ended";p.peer=None;p.decision=None;p.worker_live=false;}}}
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",target_os="windows"))]
     /// Root calls after explicit confirmation under fresh auth, no concurrent
     /// default MCP pair (cross-mode guard owned by Bridge). This listener still
     /// needs second explicit accepted-peer confirmation before serving.
@@ -45,14 +48,14 @@ impl AgentPairState{
     /// auth lock, and call callback independently checks same grant/session
     /// under auth lock per operation; Describe returns JSON true only if fresh,
     /// operations call fixed verified agent worker with native expected revision.
-    pub fn start_confirmed<A,F>(&self,grant:ConfirmedAgentGrant,app_data:&std::path::Path,peer_ready:A,mut call:F)->Result<Value,&'static str>
-        where A:FnOnce(&ConfirmedAgentGrant)->bool+Send+'static,F:FnMut(&ConfirmedAgentGrant,AgentRequest)->Result<Value,AgentError>+Send+'static{
-        use crate::desktop_mcp_external::PendingExternal;
+    pub fn start_confirmed<A,F>(&self,grant:ConfirmedAgentGrant,app:&tauri::AppHandle,peer_ready:A,mut call:F)->Result<Value,&'static str>
+        where A:FnOnce(&ConfirmedAgentGrant)->bool+Send+'static,F:FnMut(&ConfirmedAgentGrant,AgentRequest,&AtomicBool)->Result<Value,AgentError>+Send+'static{
+        use crate::desktop_mcp_external;
         let mut state=self.inner.lock().map_err(|_|ERROR)?;
         if !state.starting||state.prepared.is_some()||state.pair.as_ref().is_some_and(|p|p.worker_live){return Err(ERROR)}
         if let Some(old)=state.pair.take(){old.cancel.store(true,Ordering::Release)}
         let descriptor=grant.descriptor();if !descriptor.valid(){return Err(ERROR)}
-        let listener=PendingExternal::bind(app_data).map_err(|_|ERROR)?;let socket=listener.config_path().to_str().ok_or(ERROR)?.to_owned();
+        let listener=desktop_mcp_external::bind_native(app).map_err(|_|ERROR)?;let socket=listener.endpoint().map_err(|_|ERROR)?;
         let mut random=[0u8;16];getrandom::fill(&mut random).map_err(|_|ERROR)?;let id:String=random.iter().map(|b|format!("{b:02x}")).collect();
         let scope=json!({"scope":"assigned_local_agent","mode":"assigned_agent","runId":descriptor.run_id,"graph":descriptor.graph,"runInstance":descriptor.run_instance,"stageId":descriptor.stage_id,"agentId":descriptor.agent_id,"attempt":descriptor.attempt,"revision":descriptor.revision,"expiresAt":descriptor.expires_at});
         let cancel=Arc::new(AtomicBool::new(false));*state=State{prepared:None,starting:false,pair:Some(Pair{id:id.clone(),phase:"waiting",socket,deadline:Instant::now()+Duration::from_secs(90),scope,peer:None,decision:None,cancel:cancel.clone(),worker_live:true})};drop(state);
@@ -71,7 +74,7 @@ impl AgentPairState{
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-            },descriptor,|req|{if call_cancel.load(Ordering::Acquire){return Err(AgentError::SessionEnded)}let result=call(&grant_call,req)?;if call_cancel.load(Ordering::Acquire){return Err(AgentError::SessionEnded)}Ok(result)});
+            },descriptor,|req|{if call_cancel.load(Ordering::Acquire){return Err(AgentError::SessionEnded)}let result=call(&grant_call,req,&call_cancel)?;if call_cancel.load(Ordering::Acquire){return Err(AgentError::SessionEnded)}Ok(result)});
             end.end_if(&end_id);
         }).is_err(){self.end_if(&id);return Err(ERROR)}
         self.snapshot()
@@ -83,8 +86,9 @@ impl AgentPairState{
     fn p()->VerifiedPrincipal{VerifiedPrincipal{account_id:"A".repeat(22),account_revision:1,generation:1,expires_at:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()+600,access:"full".into(),agent_id:None}}
     fn s()->AgentSelection{AgentSelection{run_id:"local-a".into(),graph:"short-v7".into(),run_instance:"b".repeat(32),expected_revision:1,stage_id:"01-reference".into(),agent_id:"chatgpt".into(),attempt:1}}
     fn status(s:&AgentSelection)->Value{json!({"scope":"local_only","mode":"local","runId":s.run_id,"graph":s.graph,"runInstance":s.run_instance,"revision":s.expected_revision,"stages":[{"id":s.stage_id,"agent":s.agent_id,"attempt":s.attempt,"state":"assigned","progress":0}]})}
-    #[test]fn prepared_is_not_peer_approval(){let pair=AgentPairState::default();let principal=p();let selection=s();let value=pair.prepare(selection.clone(),&principal,&status(&selection)).unwrap();let id=value["confirmationId"].as_str().unwrap();assert!(pair.busy());assert_eq!(pair.snapshot().unwrap()["phase"],"confirmScope");assert!(pair.decide_peer(id,true).is_err());assert_eq!(pair.prepared_selection(id).unwrap(),selection);assert!(pair.prepare(s(),&principal,&status(&selection)).is_err());let _=pair.confirm(id,true,&principal,&status(&selection)).unwrap();assert_eq!(pair.snapshot().unwrap()["phase"],"ended");assert!(pair.busy());pair.cancel();assert!(pair.confirm(id,true,&principal,&status(&selection)).is_err());}
-    #[test]fn cancel_and_reject_invalidate_prepared(){let pair=AgentPairState::default();let principal=p();let selection=s();let value=pair.prepare(selection.clone(),&principal,&status(&selection)).unwrap();let id=value["confirmationId"].as_str().unwrap();assert!(pair.confirm(id,false,&principal,&status(&selection)).is_err());assert!(!pair.busy());let value=pair.prepare(selection.clone(),&principal,&status(&selection)).unwrap();let id=value["confirmationId"].as_str().unwrap();pair.cancel();assert!(!pair.busy());assert!(pair.confirm(id,true,&principal,&status(&selection)).is_err());}
+    #[test]fn prepared_is_not_peer_approval(){let pair=AgentPairState::default();let principal=p();let selection=s();let value=pair.prepare(pair.ticket().unwrap(),selection.clone(),&principal,&status(&selection)).unwrap();let id=value["confirmationId"].as_str().unwrap();assert!(pair.busy());assert_eq!(pair.snapshot().unwrap()["phase"],"confirmScope");assert!(pair.decide_peer(id,true).is_err());assert_eq!(pair.prepared_selection(id).unwrap(),selection);assert!(pair.prepare(pair.ticket().unwrap(),s(),&principal,&status(&selection)).is_err());let _=pair.confirm(id,true,&principal,&status(&selection)).unwrap();assert_eq!(pair.snapshot().unwrap()["phase"],"ended");assert!(pair.busy());pair.cancel();assert!(pair.confirm(id,true,&principal,&status(&selection)).is_err());}
+    #[test]fn cancel_during_slow_prepare_cannot_create_scope(){let pair=AgentPairState::default();let principal=p();let selection=s();let old=pair.ticket().unwrap();pair.cancel();assert!(pair.prepare(old,selection.clone(),&principal,&status(&selection)).is_err());assert!(!pair.busy());assert!(pair.prepare(pair.ticket().unwrap(),selection.clone(),&principal,&status(&selection)).is_ok());}
+    #[test]fn cancel_and_reject_invalidate_prepared(){let pair=AgentPairState::default();let principal=p();let selection=s();let value=pair.prepare(pair.ticket().unwrap(),selection.clone(),&principal,&status(&selection)).unwrap();let id=value["confirmationId"].as_str().unwrap();assert!(pair.confirm(id,false,&principal,&status(&selection)).is_err());assert!(!pair.busy());let value=pair.prepare(pair.ticket().unwrap(),selection.clone(),&principal,&status(&selection)).unwrap();let id=value["confirmationId"].as_str().unwrap();pair.cancel();assert!(!pair.busy());assert!(pair.confirm(id,true,&principal,&status(&selection)).is_err());}
 }
 
 #[derive(serde::Deserialize)]
@@ -99,14 +103,14 @@ use tauri::{Manager,State as TauriState,WebviewWindow};
 #[tauri::command]
 pub async fn native_agent_mcp_prepare(window:WebviewWindow,state:TauriState<'_,Bridge>,request:AgentSelection)->Result<Value,String>{
     local_workspace_window::require_visible(&window).map_err(str::to_owned)?;
-    #[cfg(not(target_os="linux"))] {let _=(state,request);Err(ERROR.into())}
-    #[cfg(target_os="linux")] {
-        let bridge=state.inner().clone();let app=window.app_handle().clone();
+    #[cfg(not(any(target_os="linux",target_os="windows")))] {let _=(state,request);Err(ERROR.into())}
+    #[cfg(any(target_os="linux",target_os="windows"))] {
+        let bridge=state.inner().clone();let app=window.app_handle().clone();let ticket=bridge.agent_mcp.ticket().map_err(str::to_owned)?;
         tauri::async_runtime::spawn_blocking(move||{
             let _mode=bridge.mcp_mode.lock().map_err(|_|ERROR.to_owned())?;
-            if bridge.mcp.busy(){return Err(ERROR.into())}
-            let view=bridge.prepare_agent_scope(&app,request)?;
-            if local_workspace_window::require_visible(&window.clone()).is_err(){bridge.agent_mcp.cancel();return Err(ERROR.into())}
+            if !crate::desktop_mcp_external::supported()||!bridge.agent_mcp.current(ticket)||bridge.mcp.busy(){return Err(ERROR.into())}
+            let view=bridge.prepare_agent_scope(&app,request,ticket)?;
+            if !bridge.agent_mcp.current(ticket)||local_workspace_window::require_visible(&window.clone()).is_err(){bridge.agent_mcp.cancel();return Err(ERROR.into())}
             Ok(view)
         }).await.map_err(|_|ERROR.to_owned())?
     }
@@ -115,19 +119,18 @@ pub async fn native_agent_mcp_prepare(window:WebviewWindow,state:TauriState<'_,B
 #[tauri::command]
 pub async fn native_agent_mcp_confirm(window:WebviewWindow,state:TauriState<'_,Bridge>,request:AgentConfirm)->Result<Value,String>{
     local_workspace_window::require_visible(&window).map_err(str::to_owned)?;
-    #[cfg(not(target_os="linux"))] {let _=(state,request);Err(ERROR.into())}
-    #[cfg(target_os="linux")] {
+    #[cfg(not(any(target_os="linux",target_os="windows")))] {let _=(state,request);Err(ERROR.into())}
+    #[cfg(any(target_os="linux",target_os="windows"))] {
         let bridge=state.inner().clone();let app=window.app_handle().clone();
         tauri::async_runtime::spawn_blocking(move||{
             let _mode=bridge.mcp_mode.lock().map_err(|_|ERROR.to_owned())?;
             if !request.approve{return bridge.agent_mcp.reject_prepared(&request.confirmation_id).map_err(str::to_owned)}
-            if bridge.mcp.busy(){return Err(ERROR.into())}
+            if !crate::desktop_mcp_external::supported()||bridge.mcp.busy(){return Err(ERROR.into())}
             let result=(||{
                 let grant=bridge.confirm_agent_scope(&app,&request.confirmation_id)?;
                 if local_workspace_window::require_visible(&window.clone()).is_err(){return Err(ERROR.into())}
-                let path=crate::local_runtime_process::prepare_mcp_app_data(&app).map_err(str::to_owned)?;
-                let peer=bridge.clone();let peer_app=app.clone();let call=bridge.clone();
-                bridge.agent_mcp.start_confirmed(grant,&path,move|g|peer.verify_agent_peer(&peer_app,g),move|g,r|call.agent_mcp_request(&app,g,r)).map_err(str::to_owned)
+                let peer=bridge.clone();let peer_app=app.clone();let call=bridge.clone();let call_app=app.clone();
+                bridge.agent_mcp.start_confirmed(grant,&app,move|g|peer.verify_agent_peer(&peer_app,g),move|g,r,cancel|call.agent_mcp_request(&call_app,g,r,cancel)).map_err(str::to_owned)
             })();
             if result.is_err(){bridge.agent_mcp.cancel()}
             result

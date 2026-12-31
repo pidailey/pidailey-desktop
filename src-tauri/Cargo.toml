@@ -9,6 +9,11 @@ publish = false
 [build-dependencies]
 tauri-build = "=2.8.1"
 
+[features]
+# Default OFF. Only a reviewed target-QA + final release pin closure may
+# enable the separate native Windows MCP pairing capability.
+windows-mcp-reviewed = []
+
 [dependencies]
 tauri = { version = "=2.13.1", features = ["tray-icon", "image-png"] }
 open = "=5.4.5"

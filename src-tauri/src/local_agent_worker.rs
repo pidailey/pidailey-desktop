@@ -1,6 +1,6 @@
 //! Fixed agent worker adapter; native shared helper owns verified interpreter,
 //! resource closure, private workspace, exact operation, bounded process.
-#[cfg(target_os="linux")]
+#[cfg(any(target_os="linux",target_os="windows"))]
 pub fn call(app:&tauri::AppHandle,principal:&crate::desktop_auth::VerifiedPrincipal,grant:&crate::local_agent_grant::ConfirmedAgentGrant,op:&crate::desktop_mcp_agent_broker::AgentOp,revision:u64)->Result<serde_json::Value,&'static str>{
     let fields=grant.worker_fields(principal,op,revision)?;
     let p=fields.get("principal").ok_or("Assigned local task unavailable.")?;

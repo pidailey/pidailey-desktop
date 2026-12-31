@@ -78,3 +78,28 @@ displayed; the renderer never executes commands or receives grant secrets.
 Pending pairing status is bounded and visible-dialog-only. Active status
 requires explicit refresh; returning to the view never approves anything.
 Closing/hiding scrubs display; native owns cancellation and revocation.
+
+### Windows Local MCP transport (future, release-gated)
+
+Both read-only Local MCP and assigned-agent Local MCP can display the
+future Windows transport only if native verified workspace state explicitly
+reports `mcpTransport: "windows_pipe"` and the respective capability
+boolean. A Windows device, an installed companion, or Local runtime alone
+does not enable it. Waiting/peer/active native snapshots must match the
+same exact Windows platform and named-pipe transport. The only accepted
+pipe spelling is the fixed local `\\.\pipe\Pidailey.MCP.` namespace plus
+32 lowercase hexadecimal characters. Remote UNC paths, other namespaces,
+additional arguments, malformed suffixes and mixed Unix socket fields are
+rejected. The renderer displays only JSON configuration for the fixed
+companion `pidailey-local-mcp` or `pidailey-local-agent-mcp` with
+`["--pipe", pipeName]`; it never searches, executes or opens a pipe.
+Once a peer is present, the copyable connection configuration is removed.
+Windows executable and parent paths must be actual local absolute display
+identities, and all existing explicit scope/peer approvals remain required.
+A mismatched transport or verified account/capability change scrubs the
+dialog. Pending visible-only status checks remain bounded; active status
+is not polled and a known Windows expiry only changes local presentation.
+Linux Unix-socket configuration remains unchanged, including compatibility
+with the legacy native Linux capability projection. Production Windows MCP
+availability must remain disabled until the native target test and signed
+release companion binary pin are verified; these UI tests do not activate it.

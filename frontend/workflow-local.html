@@ -102,12 +102,12 @@
 <dialog id="mcp-dialog" aria-labelledby="mcp-heading">
   <div class="dialog-head"><h2 id="mcp-heading">Local MCP</h2><button type="button" id="mcp-close" class="subtle" aria-label="Close local MCP">×</button></div>
   <div class="mcp-content">
-    <p class="muted">Linux · Read-only local metadata. No agent execution, file uploads or server access.</p>
+    <p id="mcp-transport-description" class="muted">Read-only local metadata. No agent execution, file uploads or server access.</p>
     <div id="mcp-status" class="notice" role="status" aria-live="polite">Checking local companion…</div>
     <div id="mcp-command-panel" hidden>
       <label id="mcp-command-label" for="mcp-command">Companion command</label>
       <div class="mcp-command-row"><input id="mcp-command" readonly spellcheck="false" aria-label="Copyable local MCP companion command"><button type="button" id="mcp-select">Select</button></div>
-      <p class="muted tiny">Copy this command into your trusted MCP client configuration. Pidailey will not execute it for you.</p>
+      <p class="muted tiny">Copy the displayed command or configuration into your trusted MCP client. Pidailey will not execute it.</p>
     </div>
     <section id="mcp-peer" class="surface mcp-peer" hidden aria-labelledby="mcp-peer-heading">
       <h3 id="mcp-peer-heading">Connection requesting approval</h3>
@@ -127,7 +127,7 @@
 <dialog id="agent-pair-dialog" aria-labelledby="agent-pair-heading">
   <div class="dialog-head"><h2 id="agent-pair-heading">Assigned agent MCP</h2><button type="button" id="agent-pair-close" class="subtle" aria-label="Close agent pairing">×</button></div>
   <div class="mcp-content">
-    <p class="muted">Linux · One assigned local stage. Separate from read-only MCP.</p>
+    <p id="agent-transport-description" class="muted">One assigned local stage. Separate from read-only MCP.</p>
     <p id="agent-pair-status" class="notice" role="status" aria-live="polite">Checking local agent pairing…</p>
     <section class="surface mcp-peer" id="agent-pair-scope" hidden aria-labelledby="agent-pair-scope-heading">
       <h3 id="agent-pair-scope-heading">Exact task scope</h3>
@@ -137,7 +137,7 @@
     <div id="agent-pair-command-panel" hidden>
       <label id="agent-pair-command-label" for="agent-pair-command">Companion command</label>
       <div class="mcp-command-row"><input id="agent-pair-command" readonly spellcheck="false"><button type="button" id="agent-pair-select">Select</button></div>
-      <p class="muted tiny">Copy into your trusted MCP client configuration. Pidailey will not execute the command.</p>
+      <p class="muted tiny">Copy the displayed command or configuration into your trusted MCP client. Pidailey will not execute it.</p>
     </div>
     <section class="surface mcp-peer" id="agent-pair-peer" hidden aria-labelledby="agent-pair-peer-heading">
       <h3 id="agent-pair-peer-heading">Peer identity requesting approval</h3>

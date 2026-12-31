@@ -4,6 +4,7 @@ from pathlib import Path, PureWindowsPath
 import time
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from pidailey_mcp.artifacts import ArtifactError, CHUNK_BYTES, MAX_ARTIFACT_BYTES
 from pidailey_mcp import artifacts
@@ -73,6 +74,18 @@ class WindowsArtifactPolicy(unittest.TestCase):
                ("local-clip","01-autoclip",1,"../file"),("local-clip","01-autoclip",1,"file:ads"),
                ("local-clip","01-autoclip",1,"CON.mp4")]:
             with self.assertRaises(ArtifactError):_scope(private,rid,sid,attempt,name)
+
+    def test_windows_manifest_identity_includes_mandatory_roles(self):
+        from pidailey_mcp import local_runtime as local
+        from pidailey_mcp.human_review import _manifest
+        with patch.object(local.sys,"platform","win32"):
+            self.assertFalse(local._distinct_artifact_names(["01-autoclip.md","01-AUTOCLIP.MD"]))
+            self.assertTrue(local._distinct_artifact_names(["01-autoclip.md","result.mp4"]))
+            rows=[dict(run_id="local-clip",stage_id="01-autoclip",attempt=1,role=role,name=name,sha="a"*64,size=1)
+                  for role,name in (("report","01-autoclip.md"),("final_video","01-AUTOCLIP.MD"))]
+            with self.assertRaises(StoreError):_manifest(rows,"local-clip","submitted")
+        with patch.object(local.sys,"platform","linux"):
+            self.assertTrue(local._distinct_artifact_names(["01-autoclip.md","01-AUTOCLIP.MD"]))
 
     def test_reparse_hardlink_wrong_volume_empty_or_oversize_before_read(self):
         bad=[FileInfo(ObjectInfo(SERIAL,99,0x400,1),5,10,20),

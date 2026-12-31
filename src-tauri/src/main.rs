@@ -8,6 +8,9 @@ mod desktop_session_vault;
 mod sdk_handoff;
 mod desktop_mcp_broker;
 mod desktop_mcp_external;
+#[cfg(target_os="windows")]
+mod desktop_mcp_windows;
+mod desktop_mcp_socket_recovery;
 mod local_mcp_pair;
 mod desktop_mcp_agent_broker;
 mod local_agent_grant;

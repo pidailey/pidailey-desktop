@@ -61,6 +61,12 @@ class WindowsAgentWorker(unittest.TestCase):
         owner=LocalWorkspace(root,lambda:human)
         run=owner.create("local-clip","clip-v9","Synthetic Windows assigned worker",{"01-autoclip":"muse","02-upload":"claude"},
                          run_type="reference",reference_url="https://youtu.be/abcDEF12345")
+        created_actions=[{"stage_id":"01-autoclip","agent_id":"muse","attempt":1},
+                         {"stage_id":"02-upload","agent_id":"claude","attempt":1}]
+        self.assertEqual(run["agent_actions"],created_actions)
+        self.assertEqual(owner.status(run["run_id"])["agent_actions"],created_actions)
+        readonly=LocalWorkspace(root,lambda:dataclasses.replace(human,access="read_only"))
+        self.assertEqual(readonly.status(run["run_id"])["agent_actions"],[])
         now=int(time.time())
         grant=AgentGrant(secrets.token_hex(16),account,1,1,"muse",run["run_id"],run["graph"],run["run_instance"],
                          "01-autoclip",1,now,now+600)
@@ -73,6 +79,33 @@ class WindowsAgentWorker(unittest.TestCase):
         source=host/"fixture.rs";source.write_text(RUST_PARENT,encoding="utf-8")
         native=host/"pidailey-desktop.exe"
         subprocess.run([rustc,str(source),"-o",str(native)],check=True,timeout=120)
+        # Real fixed human worker read-only probe used by native Windows
+        # runtime availability: exact current account, existing workspace,
+        # no initializer/grant/authority or other route.
+        def human_probe(identity,workspace=root):
+            envelope={"schema":1,"workspace":str(workspace),"principal":dataclasses.asdict(identity),
+                      "operation":"list_runs","args":{}}
+            proc=subprocess.run([str(native),str(py),str(RESOURCE/"runtime_entry.py")],
+                input=json.dumps(envelope).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=45)
+            self.assertEqual(proc.stderr,b"")
+            result=json.loads(proc.stdout);self.assertEqual(proc.returncode==0,result["ok"])
+            return result
+        probe=human_probe(human)
+        self.assertTrue(probe["ok"])
+        view=probe["result"]
+        self.assertEqual(set(view),{"scope","mode","initialized","runs"})
+        self.assertTrue(view["initialized"])
+        self.assertEqual(view["scope"],"local_only");self.assertEqual(view["mode"],"local")
+        self.assertEqual(view["runs"][0]["agentActions"],
+            [{"stageId":item["stage_id"],"agentId":item["agent_id"],"attempt":item["attempt"]} for item in created_actions])
+        foreign=dataclasses.replace(human,account_id=secrets.token_urlsafe(16))
+        self.assertFalse(human_probe(foreign)["ok"])
+        fresh_path=Path(native_workspace_path(foreign.account_id))
+        self.assertFalse(fresh_path.exists())
+        fresh=human_probe(foreign,fresh_path)
+        self.assertTrue(fresh["ok"])
+        self.assertEqual(fresh["result"],{"scope":"local_only","mode":"local","initialized":False,"runs":[]})
+        self.assertFalse(fresh_path.exists())
         def call(op,revision,args,*,selected=grant,direct=False,identity=human):
             envelope={"schema":1,"workspace":str(root),"principal":dataclasses.asdict(identity),"grant":dataclasses.asdict(selected),
                       "expected_revision":revision,"operation":op,"args":args}
@@ -101,9 +134,14 @@ class WindowsAgentWorker(unittest.TestCase):
         try:self.assertFalse(call("submit",4,{"role_files":{"final_video":["result.mp4"]}})["ok"])
         finally:alias.unlink()
         self.assertFalse(call("submit",4,{"role_files":{"final_video":["../result.mp4"]}})["ok"])
+        # A case alias of the mandatory report is the same actual NTFS
+        # file, not an independent submitted artifact role.
+        self.assertFalse(call("submit",4,{"role_files":{"final_video":["01-AUTOCLIP.MD"]}})["ok"])
+        self.assertEqual(owner.status(run["run_id"])["revision"],4)
         submit=call("submit",4,{"role_files":{"final_video":["result.mp4"]}})["result"]
         self.assertEqual((submit["revision"],submit["artifact_count"],submit["validation"]),(5,2,"manifest_only"))
         self.assertFalse(submit["cloud_completed"])
+        self.assertEqual(owner.status(run["run_id"])["agent_actions"],[created_actions[1]])
         owner.review(run["run_id"],"01-autoclip","approve",expected_attempt=1)
         owner.approve_gate(run["run_id"],"02-upload","final","Synthetic final review",expected_attempt=1)
         final=dataclasses.replace(grant,grant_id=secrets.token_hex(16),agent_id="claude",stage_id="02-upload")

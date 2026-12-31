@@ -120,3 +120,24 @@ mod linux{
     #[test]fn actual_socketpair_only_one_grant_and_no_retry(){use std::{io::{Read,Write},os::unix::net::UnixStream,sync::atomic::AtomicBool,thread,time::Duration};let g=grant();let copy=g.clone();let (a,mut b)=UnixStream::pair().unwrap();b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();let worker=thread::spawn(move||{let mut calls=0;serve(a,&AtomicBool::new(false),g,|req|{match req{AgentRequest::Describe=>Ok(Value::Bool(true)),AgentRequest::Operation{expected_revision,op:AgentOp::Status}=>{assert_eq!(expected_revision,1);calls+=1;if calls==1{Ok(value(&copy))}else{Err(AgentError::SessionEnded)}},_=>panic!("unexpected operation")}}).unwrap()});for (seq,op) in [(1,"describe_agent_grant"),(2,"get_assigned_task"),(3,"get_assigned_task")]{let req=serde_json::to_vec(&json!({"v":1,"seq":seq,"op":op,"args":{}})).unwrap();b.write_all(&(req.len() as u32).to_be_bytes()).unwrap();b.write_all(&req).unwrap();let mut len=[0;4];b.read_exact(&mut len).unwrap();let mut bytes=vec![0;u32::from_be_bytes(len) as usize];b.read_exact(&mut bytes).unwrap();let result:Value=serde_json::from_slice(&bytes).unwrap();assert_eq!(result["ok"],seq!=3);assert!(!result.to_string().contains("grant_id"));}let mut byte=[0];assert_eq!(b.read(&mut byte).unwrap(),0);worker.join().unwrap();}
 
 }
+
+// Gated Windows named-pipe adapter. Immutable grant and the existing
+// exact parser/worker projection remain authoritative; no new tool surface.
+#[cfg(target_os="windows")]
+pub(crate) fn serve_windows<F>(pipe:crate::desktop_mcp_windows::Pipe,cancel:&std::sync::atomic::AtomicBool,grant:GrantDescriptor,mut call:F)->std::io::Result<()>
+where F:FnMut(AgentRequest)->Result<Value,AgentError>{
+    use std::{io,time::{Instant,Duration}};
+    let fail=||io::Error::other("assigned local MCP unavailable");
+    if !grant.valid(){return Err(fail())}
+    let remaining=grant.expires_at.checked_sub(now().ok_or_else(fail)?).ok_or_else(fail)?;
+    let deadline=Instant::now()+Duration::from_secs(remaining.min(MAX_GRANT));let mut seq=0u64;let mut revision=grant.revision;
+    while pipe.permitted(cancel,deadline){
+        let bytes=match pipe.frame(cancel,deadline){Ok(v)=>v,Err(e)if matches!(e.kind(),io::ErrorKind::UnexpectedEof|io::ErrorKind::ConnectionReset|io::ErrorKind::TimedOut)=>break,Err(e)=>return Err(e)};
+        seq=seq.checked_add(1).ok_or_else(fail)?;let op=parse(&bytes,seq).map_err(|_|fail())?;
+        let req=match &op{None=>AgentRequest::Describe,Some(op)=>AgentRequest::Operation{op:op.clone(),expected_revision:revision}};
+        if !pipe.permitted(cancel,deadline){break}let result=call(req);if !pipe.permitted(cancel,deadline){break}
+        let data=match (op,result){(None,Ok(Value::Bool(true)))=>Some(grant.describe()),(Some(op),Ok(v))=>match project(&grant,&op,revision,&v){Ok((d,next))=>{revision=next;Some(d)},Err(())=>None},_=>None};
+        let end=data.is_none();let reply=match data{Some(v)=>json!({"v":1,"seq":seq,"ok":true,"data":v}),None=>json!({"v":1,"seq":seq,"ok":false})};
+        pipe.respond(cancel,deadline,&serde_json::to_vec(&reply).map_err(|_|fail())?)?;if end{break}
+    }Ok(())
+}

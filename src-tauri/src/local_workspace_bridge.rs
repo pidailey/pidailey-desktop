@@ -45,7 +45,7 @@ fn pending(pair: &Pair) -> Option<Value> {
 
 fn empty(reason: &str) -> Value {
     json!({"authenticated":false,"authPending":false,"workspaceAccess":false,"savedSessionAvailable":false,"sessionVaultAvailable":false,"sessionRemembered":false,"localAvailable":false,
-        "canCreate":false,"mcpAvailable":false,"agentMcpAvailable":false,"cliAvailable":false,"localReason":reason,"serverStatus":"unknown","runs":[]})
+        "canCreate":false,"mcpAvailable":false,"mcpTransport":null,"agentMcpAvailable":false,"cliAvailable":false,"localReason":reason,"serverStatus":"unknown","runs":[]})
 }
 
 fn vault_view(view:&mut Value,auth:&DesktopAuth){
@@ -113,7 +113,7 @@ fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
     };
     let view=auth.snapshot().map(account_view).ok_or_else(|| ERROR.to_owned())?;
     let mut output=json!({"authenticated":true,"authPending":false,"workspaceAccess":true,"freshForSeconds":auth.fresh_for_seconds().unwrap_or(1),"account":view,
-        "localAvailable":false,"canCreate":false,"mcpAvailable":false,"agentMcpAvailable":false,"cliAvailable":false,"serverStatus":"online","runs":[]});
+        "localAvailable":false,"canCreate":false,"mcpAvailable":false,"mcpTransport":null,"agentMcpAvailable":false,"cliAvailable":false,"serverStatus":"online","runs":[]});
     output["sessionGeneration"]=json!(principal.generation);
     vault_view(&mut output,auth);
     if !local_runtime_process::supported() {
@@ -127,8 +127,10 @@ fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
             output["runs"]=result["runs"].clone();
             output["localAvailable"]=json!(true);
             output["canCreate"]=json!(full);
-            output["mcpAvailable"]=json!(cfg!(target_os="linux"));
-            output["agentMcpAvailable"]=json!(cfg!(target_os="linux") && full && local_runtime_process::agent_runtime_available(app,&encoded));
+            let transport=crate::desktop_mcp_external::transport();
+            output["mcpAvailable"]=json!(transport.is_some());
+            output["mcpTransport"]=json!(transport);
+            output["agentMcpAvailable"]=json!(transport.is_some() && full && local_runtime_process::agent_runtime_available(app,&encoded));
             output["cliAvailable"]=json!(sdk_available(app));
         }
         _=>{output["localReason"]=json!("The private local runtime or workspace is unavailable.");}
@@ -429,22 +431,32 @@ pub async fn native_cli(window:WebviewWindow,state:State<'_,Bridge>)->Result<Val
     }).await.map_err(|_|ERROR.to_owned())?
 }
 
-#[cfg(target_os="linux")]
+#[cfg(any(target_os="linux",target_os="windows"))]
 impl Bridge {
     pub(crate) fn fresh_mcp_identity(&self)->Result<crate::sdk_handoff::VerifiedSdkIdentity,()> {
         let mut state=self.inner.lock().map_err(|_|())?;
         let p=state.auth.as_mut().ok_or(())?.verify_principal().map_err(|_|())?;
         Ok(sdk_identity(&p))
     }
-    pub(crate) fn read_mcp(&self,app:&AppHandle,expected:&crate::sdk_handoff::VerifiedSdkIdentity,op:crate::desktop_mcp_broker::ReadOp)
+    pub(crate) fn read_mcp(&self,app:&AppHandle,expected:&crate::sdk_handoff::VerifiedSdkIdentity,op:crate::desktop_mcp_broker::ReadOp,cancel:&std::sync::atomic::AtomicBool)
         ->Result<Value,crate::desktop_mcp_broker::ReadError>{
         use crate::desktop_mcp_broker::ReadError;
+        use std::sync::atomic::Ordering;
         let mut inner=self.inner.lock().map_err(|_|ReadError::SessionEnded)?;
-        let p=inner.auth.as_mut().ok_or(ReadError::SessionEnded)?.verify_principal().map_err(|_|ReadError::SessionEnded)?;
-        if &sdk_identity(&p)!=expected{return Err(ReadError::SessionEnded);}
+        if cancel.load(Ordering::Acquire){return Err(ReadError::SessionEnded)}
+        let auth=inner.auth.as_mut().ok_or(ReadError::SessionEnded)?;
+        let p=auth.verify_principal().map_err(|_|ReadError::SessionEnded)?;
+        if cancel.load(Ordering::Acquire)||&sdk_identity(&p)!=expected{return Err(ReadError::SessionEnded)}
         let value=serde_json::to_value(p).map_err(|_|ReadError::Unavailable)?;
         let (operation,args)=op.runtime_call();
-        local_runtime_process::call(app,&value,operation,args).map_err(|_|ReadError::Unavailable)
+        let result=local_runtime_process::call(app,&value,operation,args).map_err(|_|ReadError::Unavailable);
+        // Recheck same verified role/account/revision/generation after the
+        // bounded worker, just as assigned-agent operations do. Never return
+        // previously read metadata to a revoked or cancelled connection.
+        if cancel.load(Ordering::Acquire){return Err(ReadError::SessionEnded)}
+        let current=auth.verify_principal().map_err(|_|ReadError::SessionEnded)?;
+        if cancel.load(Ordering::Acquire)||&sdk_identity(&current)!=expected{return Err(ReadError::SessionEnded)}
+        result
     }
 }
 
@@ -486,9 +498,9 @@ pub async fn native_session_forget(window:WebviewWindow,state:State<'_,Bridge>)-
 impl Bridge {
     pub(crate) fn cancel_mcp(&self){self.mcp.cancel();self.agent_mcp.cancel();}
 
-    #[cfg(target_os="linux")]
-    pub(crate) fn prepare_agent_scope(&self,app:&AppHandle,selection:crate::local_agent_grant::AgentSelection)->Result<Value,String>{
-        if !selection.valid_shape(){return Err(ERROR.into())}
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    pub(crate) fn prepare_agent_scope(&self,app:&AppHandle,selection:crate::local_agent_grant::AgentSelection,ticket:u64)->Result<Value,String>{
+        if !crate::desktop_mcp_external::supported()||!selection.valid_shape(){return Err(ERROR.into())}
         let mut inner=self.inner.lock().map_err(|_|ERROR.to_owned())?;
         let auth=inner.auth.as_mut().ok_or_else(||ERROR.to_owned())?;
         let p=auth.verify_principal().map_err(|_|ERROR.to_owned())?;
@@ -498,11 +510,12 @@ impl Bridge {
         let status=local_runtime_process::call(app,&encoded,"status",json!({"run_id":selection.run_id})).map_err(str::to_owned)?;
         let current=auth.verify_principal().map_err(|_|ERROR.to_owned())?;
         if serde_json::to_value(&current).ok().as_ref()!=Some(&encoded){return Err(ERROR.into())}
-        self.agent_mcp.prepare(selection,&current,&status).map_err(str::to_owned)
+        self.agent_mcp.prepare(ticket,selection,&current,&status).map_err(str::to_owned)
     }
 
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",target_os="windows"))]
     pub(crate) fn confirm_agent_scope(&self,app:&AppHandle,id:&str)->Result<crate::local_agent_grant::ConfirmedAgentGrant,String>{
+        if !crate::desktop_mcp_external::supported(){return Err(ERROR.into())}
         let selection=self.agent_mcp.prepared_selection(id).map_err(str::to_owned)?;
         let mut inner=self.inner.lock().map_err(|_|ERROR.to_owned())?;
         let auth=inner.auth.as_mut().ok_or_else(||ERROR.to_owned())?;
@@ -515,7 +528,7 @@ impl Bridge {
         self.agent_mcp.confirm(id,true,&current,&status).map_err(str::to_owned)
     }
 
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os="linux",target_os="windows"))]
     pub(crate) fn verify_agent_peer(&self,app:&AppHandle,grant:&crate::local_agent_grant::ConfirmedAgentGrant)->bool{
         let Ok(mut inner)=self.inner.lock()else{return false};
         let Some(auth)=inner.auth.as_mut()else{return false};
@@ -527,13 +540,17 @@ impl Bridge {
         grant.verify_peer_ready(&current,&status).is_ok()
     }
 
-    #[cfg(target_os="linux")]
-    pub(crate) fn agent_mcp_request(&self,app:&AppHandle,grant:&crate::local_agent_grant::ConfirmedAgentGrant,request:crate::desktop_mcp_agent_broker::AgentRequest)->Result<Value,crate::desktop_mcp_agent_broker::AgentError>{
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    pub(crate) fn agent_mcp_request(&self,app:&AppHandle,grant:&crate::local_agent_grant::ConfirmedAgentGrant,request:crate::desktop_mcp_agent_broker::AgentRequest,cancel:&std::sync::atomic::AtomicBool)->Result<Value,crate::desktop_mcp_agent_broker::AgentError>{
         use crate::desktop_mcp_agent_broker::{AgentRequest,AgentError};
+        use std::sync::atomic::Ordering;
         let mut inner=self.inner.lock().map_err(|_|AgentError::SessionEnded)?;
+        // A queued call can have been cancelled while waiting for auth or
+        // during live verification. Never launch a new worker in that case.
+        if cancel.load(Ordering::Acquire){return Err(AgentError::SessionEnded)}
         let auth=inner.auth.as_mut().ok_or(AgentError::SessionEnded)?;
         let p=auth.verify_principal().map_err(|_|AgentError::SessionEnded)?;
-        if !grant.matches_principal(&p){return Err(AgentError::SessionEnded)}
+        if cancel.load(Ordering::Acquire)||!grant.matches_principal(&p){return Err(AgentError::SessionEnded)}
         let result=match request{
             AgentRequest::Describe=>{
                 let encoded=serde_json::to_value(&p).map_err(|_|AgentError::Unavailable)?;
@@ -542,8 +559,9 @@ impl Bridge {
             }
             AgentRequest::Operation{op,expected_revision}=>crate::local_agent_worker::call(app,&p,grant,&op,expected_revision).map_err(|_|AgentError::Unavailable),
         };
+        if cancel.load(Ordering::Acquire){return Err(AgentError::SessionEnded)}
         let current=auth.verify_principal().map_err(|_|AgentError::SessionEnded)?;
-        if !grant.matches_principal(&current){return Err(AgentError::SessionEnded)}
+        if cancel.load(Ordering::Acquire)||!grant.matches_principal(&current){return Err(AgentError::SessionEnded)}
         result
     }
 }

@@ -383,22 +383,26 @@ pub fn call(app: &AppHandle, principal: &Value, operation: &str, args: Value) ->
     { let _ = (app, principal, operation, args); Err("Local runtime integration requires verified OS support.") }
 }
 
-// Capability alone does not create or authorize a grant. The native broker
-// must independently verify session freshness and pairing support.
+// Independent runtime capability only. Never a grant or external transport
+// authorization: the native bridge must ALSO require the independently
+// verified desktop_mcp_external::supported() gate.
+fn agent_principal_eligible(principal:&Value,now:u64)->bool{
+    exact_keys(principal,&["account_id","account_revision","generation","expires_at","access","agent_id"])
+    &&principal.get("access").and_then(Value::as_str)==Some("full")
+    &&principal.get("agent_id")==Some(&Value::Null)
+    &&principal.get("account_id").and_then(Value::as_str).is_some_and(|v|v.len()==22&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'))
+    &&positive(principal,"account_revision").is_some()&&positive(principal,"generation").is_some()
+    &&positive(principal,"expires_at").is_some_and(|e|e>now)
+}
 pub(crate) fn agent_runtime_available(app:&AppHandle,principal:&Value)->bool{
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|n|n.as_secs());
+    if !now.is_some_and(|n|agent_principal_eligible(principal,n)){return false;}
     #[cfg(target_os="linux")]
-    {
-        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|n|n.as_secs());
-        exact_keys(principal,&["account_id","account_revision","generation","expires_at","access","agent_id"])
-        &&principal.get("access").and_then(Value::as_str)==Some("full")
-        &&principal.get("agent_id")==Some(&Value::Null)
-        &&principal.get("account_id").and_then(Value::as_str).is_some_and(|v|v.len()==22&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'))
-        &&positive(principal,"account_revision").is_some()&&positive(principal,"generation").is_some()
-        &&now.is_some_and(|n|positive(principal,"expires_at").is_some_and(|e|e>n))
-        &&linux::agent_available(app)
-    }
-    #[cfg(not(target_os="linux"))]
-    {let _=(app,principal);false}
+    { linux::agent_available(app) }
+    #[cfg(target_os="windows")]
+    {crate::local_runtime_windows::agent_available(app,principal)}
+    #[cfg(not(any(target_os="linux",target_os="windows")))]
+    {let _=app;false}
 }
 
 // Native broker entry only; there is intentionally no renderer command for it.
@@ -433,6 +437,17 @@ mod agent_envelope_tests{
                      "run_instance":"2".repeat(32),"stage_id":"01-autoclip","attempt":1,
                      "issued_at":now,"expires_at":now+600});
         (p,g)
+    }
+    #[test]
+    fn agent_candidate_requires_exact_full_human_unexpired_identity(){
+        let (p,_)=pair();
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(agent_principal_eligible(&p,now));
+        for (key,value) in [("access",json!("read_only")),("account_id",json!("bad")),("account_revision",json!(0)),
+            ("generation",json!(0)),("expires_at",json!(now)),("agent_id",json!("muse"))]{
+            let mut v=p.clone();v[key]=value;assert!(!agent_principal_eligible(&v,now));
+        }
+        let mut v=p;v["path"]=json!("untrusted");assert!(!agent_principal_eligible(&v,now));
     }
     #[test]
     fn native_agent_envelope_fixed_authority_and_args(){

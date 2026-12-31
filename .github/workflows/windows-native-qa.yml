@@ -1,0 +1,181 @@
+name: Verify Windows native workspace and Local MCP (no publish)
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_commit_sha:
+        description: Exact full immutable main commit SHA of the approved Windows QA candidate
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pidailey-desktop-windows-native-qa
+  cancel-in-progress: false
+
+jobs:
+  windows-native-qa:
+    if: github.repository == 'pidailey/pidailey-desktop' && github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CI: 'true'
+      CARGO_TERM_COLOR: never
+      RUST_VERSION: '1.101.0'
+      RUST_TARGET: x86_64-pc-windows-msvc
+      EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+    steps:
+      - name: Check out exact trusted main source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Require exact candidate identity
+        shell: pwsh
+        run: |
+          if ($env:EXPECTED_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:GITHUB_SHA -cne $env:EXPECTED_SHA) { throw 'Expected exact main candidate SHA' }
+          $actual=git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -cne $env:EXPECTED_SHA) { throw 'Candidate checkout mismatch' }
+          if (!(Test-Path -LiteralPath 'src-tauri/src/desktop_mcp_windows.rs' -PathType Leaf) -or !(Test-Path -LiteralPath 'local-mcp/tests/test_windows_pipe_candidate.py' -PathType Leaf)) { throw 'Windows native MCP fixture not integrated yet' }
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Set up pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          rustup target add "$RUST_TARGET"
+          rustc --version
+          cargo --version
+
+      - name: Install exact desktop CLI
+        run: npm ci
+
+      - name: Validate desktop package and configuration
+        run: npm test
+
+      - name: Verify exact bundled runtime source closure on native checkout
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then py=python; else py=python3; fi
+          "$py" -I -B - <<'PY'
+          import hashlib, re, stat, subprocess
+          from pathlib import Path, PurePosixPath
+          root = Path("src-tauri/local-runtime")
+          manifest = root / "RUNTIME-SHA256SUMS"
+          for path, expected_kind in ((root, stat.S_ISDIR), (manifest, stat.S_ISREG)):
+              info = path.lstat()
+              assert expected_kind(info.st_mode) and not path.is_symlink() and not getattr(info, "st_file_attributes", 0) & 0x400
+              if path == manifest:
+                  assert info.st_size <= 1024 * 1024
+          raw = manifest.read_bytes()
+          assert raw.endswith(b"\n") and b"\r" not in raw, "Runtime manifest must preserve LF"
+          entries = {}
+          for line in raw.decode("ascii").splitlines():
+              m = re.fullmatch(r"([a-f0-9]{64})  ([A-Za-z0-9_./-]+)", line)
+              assert m, "Malformed bundled runtime manifest line"
+              digest, name = m.groups()
+              p = PurePosixPath(name)
+              assert not p.is_absolute() and all(x not in ("", ".", "..") for x in p.parts)
+              assert name == p.as_posix() and name not in entries, "Duplicate/noncanonical runtime path"
+              entries[name] = digest
+          assert list(entries) == sorted(entries), "Manifest must be canonical sorted path order"
+          required = {"runtime_entry.py", "agent_runtime_entry.py", "pidailey_mcp/agent_scope.py", "pidailey_mcp/human_review.py"}
+          assert required <= set(entries), "Missing required scoped-agent or human review runtime"
+          expected = set(entries) | {"RUNTIME-SHA256SUMS"}
+          found = set()
+          expected_dirs = {p.as_posix() for n in expected for p in PurePosixPath(n).parents if p != PurePosixPath(".")}
+          for file in root.rglob("*"):
+              info = file.lstat()
+              name = file.relative_to(root).as_posix()
+              assert not file.is_symlink() and not getattr(info, "st_file_attributes", 0) & 0x400, "Runtime symlink/reparse point"
+              if stat.S_ISDIR(info.st_mode):
+                  assert name in expected_dirs, "Unexpected bundled runtime directory"
+                  continue
+              assert stat.S_ISREG(info.st_mode) and info.st_size <= 1024*1024, "Invalid runtime member"
+              found.add(name)
+              if name != "RUNTIME-SHA256SUMS":
+                  assert name in entries and hashlib.sha256(file.read_bytes()).hexdigest() == entries[name], f"Runtime hash mismatch: {name}"
+          assert found == expected, "Runtime manifest is not exact resource closure"
+          paths = [(root / n).as_posix() for n in sorted(expected)]
+          attr = subprocess.check_output(["git", "check-attr", "-z", "text", "--", *paths]).split(b"\0")
+          assert attr[-1] == b"" and len(attr) == len(paths)*3+1
+          for i, name in enumerate(paths):
+              assert attr[i*3:i*3+3] == [name.encode(), b"text", b"unset"], "Runtime byte preservation must use -text"
+          tests = Path("tests/local-runtime-v3")
+          required_tests = ("test_local_runtime.py", "test_agent_scope.py", "test_human_review.py", "test_windows_native_runtime.py", "test_windows_agent_scope_worker.py", "test_windows_human_review.py")
+          assert all((tests / n).is_file() for n in required_tests), "Missing mandatory native-parent or human-review fixture"
+          print(f"Verified {len(entries)} pinned runtime files and mandatory fixture presence")
+          PY
+
+      - name: Stage verified Windows CPython runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p "test_windows_python_package.py"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/prepare-windows-python.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\src-tauri\windows-python\python.exe -I -B -c "import sys,sqlite3,ctypes,ssl,hashlib; assert sys.version_info[:3] == (3,13,17); assert sys.flags.isolated and sys.flags.no_site; assert sqlite3.connect(':memory:').execute('select 1').fetchone() == (1,); assert ctypes.sizeof(ctypes.c_void_p) == 8; print('Verified Windows runtime and sqlite/ctypes')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify Windows account-isolated local workspace lifecycle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:PIDAILEY_DISPOSABLE_WINDOWS_RUNTIME_TEST='1'
+          $env:PIDAILEY_TEST_EMBEDDED_PYTHON=(Resolve-Path 'src-tauri/windows-python/python.exe').Path
+          $env:PYTHONPATH=(Resolve-Path 'src-tauri/local-runtime').Path
+          python -B -m unittest discover -s tests/local-runtime-v3 -p "test_windows*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust unit tests
+        shell: bash
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target "$RUST_TARGET"
+
+      - name: Verify exact real Windows SDK and MCP native fixture
+        shell: pwsh
+        run: |
+          $python=(Resolve-Path 'src-tauri/windows-python/python.exe').Path
+          $fixture=(Resolve-Path 'local-mcp/tests/test_windows_pipe_candidate.py').Path
+          # Fixed pure Python test with no inherited CI environment secrets.
+          $start=[System.Diagnostics.ProcessStartInfo]::new()
+          $start.FileName=$python
+          $start.WorkingDirectory=(Split-Path -Parent $python)
+          $start.UseShellExecute=$false
+          $start.Environment.Clear()
+          $win=[Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
+          if ([string]::IsNullOrWhiteSpace($win)) { throw 'OS Windows directory unavailable' }
+          $start.Environment['SystemRoot']=$win
+          $start.Environment['WINDIR']=$win
+          $start.ArgumentList.Add('-I')
+          $start.ArgumentList.Add('-B')
+          $start.ArgumentList.Add($fixture)
+          $process=[System.Diagnostics.Process]::Start($start)
+          if (-not $process.WaitForExit(30000)) { $process.Kill(); $process.WaitForExit(); throw 'Windows MCP pure fixture timeout' }
+          if ($process.ExitCode -ne 0) { exit $process.ExitCode }
+          $env:PIDAILEY_WIN_MCP_TEST_PYTHON=$python
+          $env:PIDAILEY_TEST_WINDOWS_PYTHON=$python
+          function RunExactFixture([string]$Name) {
+            # A missing filter can exit zero while running zero tests. Assert
+            # the ignored test exists and then assert the actual pass count.
+            $listing = @(cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET $Name -- --ignored --exact --list 2>&1)
+            if ($LASTEXITCODE -ne 0) { $listing | Write-Host; throw 'Could not list exact native fixture' }
+            if (!(($listing | ForEach-Object { [string]$_ }) -contains "${Name}: test")) { throw 'Required native fixture absent' }
+            $output = @(cargo test --locked --release --manifest-path src-tauri/Cargo.toml --target $env:RUST_TARGET $Name -- --ignored --exact 2>&1)
+            $status=$LASTEXITCODE
+            $output | Write-Host
+            if ($status -ne 0 -or ($output -join [Environment]::NewLine) -notmatch 'test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw 'Required exact native fixture did not execute successfully' }
+          }
+          RunExactFixture 'sdk_handoff::windows_handoff::tests::actual_bundled_python_child_handshake'
+          RunExactFixture 'desktop_mcp_windows::windows_actual_python_companion_both_modes'
+
+      - name: Verify lockfiles remain unchanged
+        shell: bash
+        run: git diff --exit-code -- package-lock.json src-tauri/Cargo.lock
