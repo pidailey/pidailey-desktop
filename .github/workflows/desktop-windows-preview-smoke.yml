@@ -30,6 +30,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Verify exact Windows artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -38,6 +39,8 @@ jobs:
           EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
         shell: pwsh
         run: |
+          python -B -m unittest discover -s tests -p "test_smoke_source.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B -m unittest discover -s tests -p "test_windows_preview_artifact.py" -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B scripts/verify-windows-preview-artifact.py "$env:RUNNER_TEMP/pidailey-verified-windows"

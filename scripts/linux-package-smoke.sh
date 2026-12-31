@@ -64,16 +64,22 @@ if [[ "${1:-}" == --inside ]]; then
   done
   [[ -n "$window" ]] || { echo "No visible main app window"; exit 1; }
   xwininfo -id "$window" | grep -q "Map State: IsViewable"
+  # Give the actual mapped workspace normal user focus before visual inspection.
+  # No native bridge invocation or synthetic authorization is introduced.
+  timeout 8s xdotool windowactivate --sync "$window"
+  [[ $(xdotool getactivewindow) == "$window" ]]
   if [[ "$mode" == bundled-local ]]; then
     # Verify the actual rendered local sign-in screen, not just the native
     # title or static HTML. This is a completely fresh unprivileged home,
     # inside a network namespace without any non-loopback interfaces.
     # No credentials, approval link, or native IPC test injection is used.
     rendered=0
+    capture_ok=0; ocr_ok=0; normalized=""
     for ((i=0;i<8;i++)); do
       kill -0 "$app" 2>/dev/null || exit 1
       if timeout 5s import -window "$window" "$profile/workspace.png" 2>/dev/null; then
-        caption=$(timeout 10s tesseract "$profile/workspace.png" stdout --psm 11 2>/dev/null || true)
+        capture_ok=1
+        if caption=$(timeout 10s tesseract "$profile/workspace.png" stdout --psm 11 2>/dev/null); then ocr_ok=1; else ocr_ok=0; fi
         normalized=$(printf '%s' "$caption" | tr '\n' ' ' | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ')
         if grep -Fq 'sign in to pidailey' <<<"$normalized" &&
            grep -Fq 'authenticate securely in your browser' <<<"$normalized" &&
@@ -83,7 +89,21 @@ if [[ "${1:-}" == --inside ]]; then
       fi
       sleep 1
     done
-    [[ "$rendered" == 1 ]] || { echo "Signed-out bundled workspace marker was not rendered"; exit 1; }
+    if [[ "$rendered" != 1 ]]; then
+      # Output only fixed categories from a completely offline, synthetic profile.
+      echo "Signed-out bundled workspace marker was not rendered"
+      printf 'Diagnostic: capture=%s ocr=%s\n' "$capture_ok" "$ocr_ok"
+      for marker in 'checking workspace' 'workspace unavailable' 'verify your session' 'sign in to pidailey' 'authenticate securely' 'local runs' 'create run' 'server workspace'; do
+        if grep -Fq "$marker" <<<"$normalized"; then printf 'Visible marker: %s\n' "$marker"; fi
+      done
+      if [[ -f "$profile/app.log" && ! -L "$profile/app.log" ]]; then
+        printf 'Native log bytes: %s\n' "$(stat -c '%s' "$profile/app.log")"
+        for category in 'webkit' 'permission denied' 'ipc' 'workspace unavailable' 'panic' 'failed to load'; do
+          if LC_ALL=C grep -iqm1 -- "$category" "$profile/app.log"; then printf 'Native log category: %s\n' "$category"; fi
+        done
+      fi
+      exit 1
+    fi
     # No ordinary remote window or surviving splash may be visible.
     mapfile -t windows < <(xdotool search --onlyvisible --all --pid "$app" --name "^Pidailey" 2>/dev/null || true)
     [[ ${#windows[@]} -eq 1 && "${windows[0]}" == "$window" ]] || { echo "Unexpected app window(s)"; exit 1; }
@@ -118,6 +138,8 @@ if [[ "$mode" == bundled-local ]]; then
   command -v import >/dev/null && command -v tesseract >/dev/null || exit 2
 fi
 deb=$(realpath "$1"); script=$(realpath "$0")
+source_root=$(python3 -B "$(dirname "$script")/verify-smoke-source.py")
+[[ -d "$source_root" && $(git -C "$source_root" rev-parse HEAD) == "$EXPECTED_SHA" ]]
 [[ $(dpkg-deb --field "$deb" Architecture) == amd64 ]]
 package=$(dpkg-deb --field "$deb" Package)
 [[ "$package" =~ ^[a-z0-9][a-z0-9.+-]{1,100}$ ]]
@@ -153,8 +175,7 @@ mapfile -t candidates < <(dpkg-query -L "$package" | grep -E '^/usr/bin/[A-Za-z0
 [[ ${#candidates[@]} -eq 1 && -x "${candidates[0]}" ]]
 binary=${candidates[0]}
 # Verify exact package runtime/resource closure from the matching source commit.
-[[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ && "$GITHUB_SHA" == "${EXPECTED_SHA:-}" ]]
-source_root=$(dirname "$(dirname "$script")")
+[[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ && "${EXPECTED_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
 [[ $(git -C "$source_root" rev-parse HEAD) == "$EXPECTED_SHA" ]]
 mapfile -t runtime_pins < <(dpkg-query -L "$package" | grep -E '^/usr/lib/[^/]+/local-runtime/RUNTIME-SHA256SUMS$')
 [[ ${#runtime_pins[@]} -eq 1 ]]
@@ -185,7 +206,7 @@ created=1
 sudo -n install -d -m 700 -o "$smoke_user" -g "$smoke_user" "$profile"
 sudo -n install -d -m 700 -o "$smoke_user" -g "$smoke_user" "$profile"/{home,config,cache,data,state,runtime}
 sudo -n install -m 700 -o "$smoke_user" -g "$smoke_user" "$script" "$profile/smoke.sh"
-timeout --kill-after=10s 240s sudo -n unshare --net -- bash -c '
+if timeout --kill-after=10s 240s sudo -n unshare --net -- bash -c '
  set -euo pipefail
  links=$(ip -o link show) || exit 1
  v4=$(ip -4 route show default) || exit 1
@@ -193,4 +214,34 @@ timeout --kill-after=10s 240s sudo -n unshare --net -- bash -c '
  [[ $(printf "%s\n" "$links" | cut -d: -f2 | tr -d " ") == lo && -z "$v4" && -z "$v6" ]] || exit 1
  cd /tmp
  exec runuser -u "$1" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 USER="$1" LOGNAME="$1" GITHUB_ACTIONS=true RUNNER_OS=Linux HOME="$2/home" XDG_CONFIG_HOME="$2/config" XDG_CACHE_HOME="$2/cache" XDG_DATA_HOME="$2/data" XDG_STATE_HOME="$2/state" XDG_RUNTIME_DIR="$2/runtime" GDK_BACKEND=x11 dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24 -nolisten tcp" bash "$2/smoke.sh" --inside "$2" "$3" "$4"
-' _ "$smoke_user" "$profile" "$binary" "$mode"
+' _ "$smoke_user" "$profile" "$binary" "$mode"; then
+  exit 0
+else
+  result=$?
+  # Keep only a bounded PNG supplied by the reviewed synthetic offline test,
+  # never the disposable HOME, raw OCR output, or application log.
+  if [[ "$mode" == bundled-local && -n "${RUNNER_TEMP:-}" && -d "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]]; then
+    diagnosis="$RUNNER_TEMP/pidailey-smoke-diagnostic"
+    if mkdir -m 700 -- "$diagnosis"; then
+      if sudo -n -u "$smoke_user" python3 - "$profile/workspace.png" >"$diagnosis/workspace.png" <<'PYDIAG'
+import os, stat, sys
+path = sys.argv[1]
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, "rb") as f:
+    st = os.fstat(f.fileno())
+    if not stat.S_ISREG(st.st_mode) or not 8 <= st.st_size <= 4 * 1024 * 1024:
+        raise SystemExit(1)
+    data = f.read(4 * 1024 * 1024 + 1)
+    if len(data) != st.st_size or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise SystemExit(1)
+    sys.stdout.buffer.write(data)
+PYDIAG
+      then
+        echo "Bounded synthetic offline diagnostic screenshot retained"
+      else
+        rm -f -- "$diagnosis/workspace.png"
+      fi
+    fi
+  fi
+  exit "$result"
+fi

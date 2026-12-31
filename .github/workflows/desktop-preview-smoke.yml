@@ -39,6 +39,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Verify exact Linux artifact
         env:
           GH_TOKEN: ${{ github.token }}
@@ -46,7 +47,9 @@ jobs:
           BUILD_RUN_ID: ${{ inputs.build_run_id }}
           EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
         shell: bash
-        run: python3 scripts/verify-linux-preview-artifact.py "$RUNNER_TEMP/pidailey-verified-linux"
+        run: |
+          python3 -B -m unittest discover -s tests -p test_smoke_source.py -v
+          python3 scripts/verify-linux-preview-artifact.py "$RUNNER_TEMP/pidailey-verified-linux"
       - name: Install disposable X11 test dependencies
         shell: bash
         run: |
@@ -61,3 +64,11 @@ jobs:
           mapfile -t packages < <(find "$RUNNER_TEMP/pidailey-verified-linux" -maxdepth 1 -type f -name '*.deb')
           [[ ${#packages[@]} -eq 1 ]]
           bash scripts/linux-package-smoke.sh "${packages[0]}" "$LAUNCH_MODE"
+      - name: Retain synthetic offline screenshot only on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: pidailey-linux-offline-smoke-diagnostic
+          path: ${{ runner.temp }}/pidailey-smoke-diagnostic/workspace.png
+          if-no-files-found: ignore
+          retention-days: 1

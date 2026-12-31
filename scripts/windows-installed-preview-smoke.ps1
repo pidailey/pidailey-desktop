@@ -8,6 +8,10 @@ function Require([bool]$Condition,[string]$Message){if(!$Condition){throw $Messa
 Require ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_OS -eq 'Windows' -and
     $env:RUNNER_ENVIRONMENT -eq 'github-hosted' -and $env:GITHUB_REPOSITORY -eq 'pidailey/pidailey-desktop' -and
     $env:GITHUB_REPOSITORY_ID -eq '1518476337' -and $env:GITHUB_REF -eq 'refs/heads/main') 'Expected isolated hosted main-branch Windows CI'
+$sourceResult = @(& python -B (Join-Path $PSScriptRoot 'verify-smoke-source.py'))
+Require ($LASTEXITCODE -eq 0 -and $sourceResult.Count -eq 1) 'Verified build source unavailable'
+$buildSource = $sourceResult[0]
+Require ([System.IO.Path]::IsPathRooted($buildSource) -and (Test-Path -LiteralPath $buildSource -PathType Container)) 'Verified build source directory missing'
 $installerPath=(Get-Item -LiteralPath $Installer).FullName
 $artifactDir=Join-Path $env:RUNNER_TEMP 'pidailey-verified-windows'
 Require ((Split-Path -Parent $installerPath) -ieq $artifactDir -and (Split-Path -Leaf $installerPath) -match '^Pidailey_[0-9]+\.[0-9]+\.[0-9]+_x64-setup\.exe$') 'Expected exact verified NSIS artifact path'
@@ -102,7 +106,7 @@ try {
     Require (!(Get-LocalUser -Name $user -ErrorAction SilentlyContinue) -and !(Test-Path -LiteralPath $root)) 'Disposable test account/path collision'
     # A local random disposable credential is never logged or sent elsewhere.
     $password=ConvertTo-SecureString (([Guid]::NewGuid().ToString('N'))+'aA1!') -AsPlainText -Force
-    $account=New-LocalUser -Name $user -Password $password -Description 'Temporary isolated Pidailey hosted installer smoke'
+    $account=New-LocalUser -Name $user -Password $password -Description 'Pidailey hosted installer smoke'
     $sid=$account.SID.Value;$accountCreated=$true
     Require ($sid -match '^S-1-5-21-\d+-\d+-\d+-\d+$' -and $sid -ne $identity.User.Value) 'Unexpected synthetic user SID'
     $credential=New-Object Management.Automation.PSCredential("$env:COMPUTERNAME\$user",$password)
@@ -132,10 +136,10 @@ try {
     # Verify installed resource bytes from the exact matching source commit;
     # no user-selected interpreter or provider connection. Only then run the
     # fixed isolated stdlib smoke under the disposable blocked-network SID.
-    Require ($env:GITHUB_SHA -cmatch '^[0-9a-f]{40}$' -and $env:GITHUB_SHA -ceq $env:EXPECTED_SHA) 'Installed resource pins require matching source commit'
-    $sourceHead = (git -C (Split-Path -Parent $PSScriptRoot) rev-parse HEAD)
+    Require ($env:GITHUB_SHA -cmatch '^[0-9a-f]{40}$' -and $env:EXPECTED_SHA -cmatch '^[0-9a-f]{40}$') 'Installed resource pins require verified source commit'
+    $sourceHead = (git -C $buildSource rev-parse HEAD)
     Require ($LASTEXITCODE -eq 0 -and $sourceHead -ceq $env:EXPECTED_SHA) 'Resource pin checkout mismatch'
-    $resourceVerifier = Join-Path $PSScriptRoot 'verify-bundled-resources.py'
+    $resourceVerifier = Join-Path $buildSource 'scripts\verify-bundled-resources.py'
     & python -B $resourceVerifier --platform windows --resource-root $installDir
     Require ($LASTEXITCODE -eq 0) 'Installed Tauri resource closure mismatch'
     $python = Join-Path $installDir 'windows-python\python.exe'
