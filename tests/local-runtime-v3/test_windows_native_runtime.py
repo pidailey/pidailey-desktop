@@ -23,7 +23,7 @@ from pidailey_mcp.local_runtime import DB, Principal, LocalWorkspace
 from pidailey_mcp.store import StoreError
 from pidailey_mcp import local_runtime
 from test_local_runtime import crash_fixture,runtime_fingerprints
-from pidailey_mcp.windows_local import API,native_workspace_path,workspace_exists,guard_path
+from pidailey_mcp.windows_local import API,native_workspace_path,workspace_exists,guard_path,workspace_guard
 
 RESOURCE=Path(local_runtime.__file__).resolve().parents[1]
 ENTRY=RESOURCE/"runtime_entry.py"
@@ -101,6 +101,54 @@ class WindowsNativeRuntime(unittest.TestCase):
         self.assertEqual(p.returncode==0,r["ok"])
         return r
 
+    def readonly_crash_expected(self):
+        # Independently check exact existing-workspace and private sidecar
+        # policy. A default ACL from the crash helper may be rejected before
+        # SQLite is consulted; preserve that guard rather than repair ACLs.
+        try:
+            with workspace_guard(self.root,DB) as guard:
+                for name in (DB+"-journal",DB+"-wal",DB+"-shm"):
+                    sidecar=self.root/name
+                    try:sidecar.lstat()
+                    except FileNotFoundError:continue
+                    with guard_path(sidecar,directory=False,private=True) as journal_guard:
+                        journal_guard.recheck()
+                guard.recheck()
+        except (StoreError,OSError):
+            print("Synthetic hot journal: private path guard denied")
+            return "local_unavailable"
+
+        # Independently probe the *same pinned embedded SQLite runtime* as
+        # the native worker. Read-only, no recovery or file/ACL mutations.
+        probe="""import json, pathlib, sqlite3, sys
+c=sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri()+"?mode=ro",uri=True,timeout=5,isolation_level=None)
+try:
+    try:
+        c.execute("PRAGMA foreign_keys=ON")
+        c.execute("PRAGMA trusted_schema=OFF")
+        c.execute("PRAGMA busy_timeout=5000")
+        c.execute("PRAGMA user_version").fetchone()
+        c.execute("PRAGMA journal_mode").fetchone()
+        c.execute("BEGIN")
+        c.execute("SELECT account_id,workspace_id FROM workspace_binding WHERE singleton=1").fetchone()
+    except sqlite3.Error as exc:
+        print(json.dumps({"blocked":True,"code":getattr(exc,"sqlite_errorcode",None)}))
+    else:
+        print(json.dumps({"blocked":False,"code":None}))
+finally:
+    if c.in_transaction: c.rollback()
+    c.close()
+"""
+        result=subprocess.run([str(self.python),"-I","-B","-c",probe,str(self.root/DB)],
+                              capture_output=True,timeout=30,check=True)
+        self.assertEqual(result.stderr,b"")
+        observed=json.loads(result.stdout)
+        self.assertEqual(set(observed),{"blocked","code"})
+        self.assertIs(observed["blocked"],True,"synthetic hot journal did not block readonly SQLite")
+        self.assertTrue(observed["code"] is None or type(observed["code"]) is int)
+        print("Synthetic hot journal SQLite extended code:",observed["code"])
+        return "local_recovery_required" if observed["code"]==776 else "local_unavailable"
+
     def test_real_native_acl_pipe_sqlite_lifecycle(self):
         self.assertFalse(self.call("initialize",{},direct=True)["ok"])
         self.assertFalse(self.root.exists())
@@ -170,7 +218,9 @@ class WindowsNativeRuntime(unittest.TestCase):
         self.assertTrue(self.call("create",crash_args)["ok"])
         crash_fixture(self.root,"local-crash",self.python)
         before=runtime_fingerprints(self.root)
-        expected={"schema":1,"ok":False,"error":"local_recovery_required"}
+        expected_error=self.readonly_crash_expected()
+        self.assertEqual(runtime_fingerprints(self.root),before)
+        expected={"schema":1,"ok":False,"error":expected_error}
         self.assertEqual(self.call("list_runs",{}),expected)
         self.assertEqual(self.call("status",{"run_id":"local-crash"}),expected)
         self.assertEqual(self.call("create",{**args,"run_id":"local-no-write"}),expected)

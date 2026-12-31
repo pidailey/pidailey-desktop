@@ -54,6 +54,32 @@ def runtime_fingerprints(root):
     return tuple(hashlib.sha256((root/name).read_bytes()).hexdigest() for name in (DB,DB+"-journal"))
 
 
+def readonly_crash_expected(root):
+    """Independently probe this synthetic journal using SQLite read-only.
+
+    Python 3.10 does not expose sqlite_errorcode. A specific recovery
+    indication is justified only by SQLite's exact extended error, never
+    ambiguous text or the presence of a journal filename.
+    """
+    connection=sqlite3.connect((root/DB).as_uri()+"?mode=ro",uri=True,timeout=5,isolation_level=None)
+    try:
+        try:
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("PRAGMA busy_timeout=5000")
+            connection.execute("PRAGMA user_version").fetchone()
+            connection.execute("PRAGMA journal_mode").fetchone()
+            connection.execute("BEGIN")
+            connection.execute("SELECT account_id,workspace_id FROM workspace_binding WHERE singleton=1").fetchone()
+        except sqlite3.Error as exc:
+            return (LocalRecoveryRequired,"local_recovery_required") if getattr(
+                exc,"sqlite_errorcode",None)==getattr(sqlite3,"SQLITE_READONLY_ROLLBACK",776) else (StoreError,"local_unavailable")
+        raise AssertionError("synthetic hot journal did not block readonly SQLite")
+    finally:
+        if connection.in_transaction: connection.rollback()
+        connection.close()
+
+
 @unittest.skipUnless(os.name == "posix", "private POSIX runtime only")
 class LocalLifecycle(unittest.TestCase):
     def setUp(self):
@@ -80,10 +106,14 @@ class LocalLifecycle(unittest.TestCase):
         self.create(rid="local-crash")
         crash_fixture(self.root,"local-crash")
         before=runtime_fingerprints(self.root)
-        with self.assertRaises(LocalRecoveryRequired):
+        expected,_=readonly_crash_expected(self.root)
+        self.assertEqual(runtime_fingerprints(self.root),before)
+        with self.assertRaises(expected) as opened:
             LocalWorkspace(self.root,self.provider)
-        with self.assertRaises(LocalRecoveryRequired):
+        self.assertIs(type(opened.exception),expected)
+        with self.assertRaises(expected) as status:
             self.e.status("local-crash")
+        self.assertIs(type(status.exception),expected)
         self.assertEqual(runtime_fingerprints(self.root),before)
         # Fixture alone performs standard SQLite recovery to verify the
         # interrupted revision was never committed. No app recovery route.
@@ -336,7 +366,9 @@ int main(int argc,char **argv) {
             self.assertTrue(call("create",crash_args)[1]["ok"])
             crash_fixture(root,"local-crash")
             before=runtime_fingerprints(root)
-            expected={"schema":1,"ok":False,"error":"local_recovery_required"}
+            _,expected_error=readonly_crash_expected(root)
+            self.assertEqual(runtime_fingerprints(root),before)
+            expected={"schema":1,"ok":False,"error":expected_error}
             self.assertEqual(call("list_runs",{}),(1,expected))
             self.assertEqual(call("status",{"run_id":"local-crash"}),(1,expected))
             self.assertEqual(call("create",{**args,"run_id":"local-no-write"}),(1,expected))
