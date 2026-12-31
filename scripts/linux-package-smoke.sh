@@ -62,6 +62,12 @@ deb=$(realpath "$1"); script=$(realpath "$0")
 [[ $(dpkg-deb --field "$deb" Architecture) == amd64 ]]
 package=$(dpkg-deb --field "$deb" Package)
 [[ "$package" =~ ^[a-z0-9][a-z0-9.+-]{1,100}$ ]]
+version=$(dpkg-deb --field "$deb" Version)
+[[ -n "$version" ]]
+if dpkg-query -W "$package" >/dev/null 2>&1; then
+  echo "The package is already present; expected a clean runner"
+  exit 1
+fi
 # Acquire dependencies without executing the verified package, then install
 # with network egress unavailable even to its Debian maintainer scripts.
 sudo -n apt-get install --download-only -y --no-install-recommends "$deb"
@@ -71,8 +77,19 @@ timeout --kill-after=10s 180s sudo -n unshare --net -- bash -c '
  v4=$(ip -4 route show default) || exit 1
  v6=$(ip -6 route show default) || exit 1
  [[ $(printf "%s\n" "$links" | cut -d: -f2 | tr -d " ") == lo && -z "$v4" && -z "$v6" ]] || exit 1
- exec apt-get install --no-download -y --no-install-recommends "$1"
+ # APT Jammy can lose the absolute local .deb filename when a
+ # download-only transaction is followed by --no-download. Keep the exact
+ # local archive in dpkg, and use APT solely for cached dependencies.
+ dpkg --unpack "$1"
+ export DEBIAN_FRONTEND=noninteractive
+ exec apt-get --no-download --no-remove --fix-broken -y --no-install-recommends install
 ' _ "$deb"
+[[ $(dpkg-query -W -f='${Status}' "$package:amd64") == 'install ok installed' ]]
+[[ $(dpkg-query -W -f='${Version}' "$package:amd64") == "$version" ]]
+[[ $(dpkg-query -W -f='${Architecture}' "$package:amd64") == amd64 ]]
+audit=$(dpkg --audit)
+[[ -z "$audit" ]] || { echo "Incomplete package transaction"; exit 1; }
+echo "Exact verified Linux package installed offline"
 mapfile -t candidates < <(dpkg-query -L "$package" | grep -E '^/usr/bin/[A-Za-z0-9._-]+$')
 [[ ${#candidates[@]} -eq 1 && -x "${candidates[0]}" ]]
 binary=${candidates[0]}
