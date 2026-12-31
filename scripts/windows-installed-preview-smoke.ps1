@@ -67,6 +67,15 @@ $wvRoot=Join-Path ${env:ProgramFiles(x86)} 'Microsoft\EdgeWebView\Application'
 Require (Test-Path -LiteralPath $wvRoot -PathType Container) 'Machine WebView2 runtime missing on runner'
 $wv=@(Get-ChildItem -LiteralPath $wvRoot -Directory | Where-Object Name -match '^\d+\.\d+\.\d+\.\d+$' | ForEach-Object { Join-Path $_.FullName 'msedgewebview2.exe' } | Where-Object {Test-Path -LiteralPath $_ -PathType Leaf})
 Require ($wv.Count -ge 1) 'Machine WebView2 executable missing'
+# The exact current-user Tauri NSIS bundle looks for machine WebView2's
+# EdgeUpdate client version in this registry view before considering download.
+# A directory by itself is not enough proof of a usable offline prerequisite.
+$wvRegistry='HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+$wvVersion=Get-ItemPropertyValue -LiteralPath $wvRegistry -Name pv -ErrorAction SilentlyContinue
+Require ($null -ne $wvVersion -and $wvVersion -match '^\d+\.\d+\.\d+\.\d+$' -and [version]$wvVersion -gt [version]'0.0.0.0') 'Machine WebView2 registration is missing or invalid; offline installer dependency unverified'
+Require (Test-Path -LiteralPath (Join-Path (Join-Path $wvRoot $wvVersion) 'msedgewebview2.exe') -PathType Leaf) 'Registered machine WebView2 executable missing'
+Write-Host ('Machine WebView2 registered version: ' + $wvVersion)
+
 Require (@(Get-NetFirewallProfile | Where-Object Enabled -ne 'True').Count -eq 0) 'Firewall profiles must already be active; do not alter global defaults'
 $id=[Guid]::NewGuid().ToString('N');$user='pdsmk'+$id.Substring(0,12)
 $root=Join-Path $env:ProgramData ('PidaileySmoke-'+$id)
@@ -74,7 +83,9 @@ $installDir=Join-Path $root 'app';$copy=Join-Path $root $expectedName
 $rule='PidaileySmoke-'+$id;$ruleCreated=$false;$accountCreated=$false;$rootCreated=$false
 $sid=$null;$credential=$null;$password=$null;$app=$null;$setup=$null;$uninstaller=$null;$helper=$null
 $cleaned=$true;$passed=$false
-function RunOwned([string]$File,[string[]]$Arguments,[int]$Timeout){
+function RunOwned([string]$Phase,[string]$File,[string[]]$Arguments,[int]$Timeout){
+    Require ($Phase -in @('setup','stdlib','app','uninstall','cleanup-uninstall')) 'Unexpected operation phase'
+    Write-Host ('Starting disposable phase: ' + $Phase)
     # Use new dummy profile and machine default environment; never pass CI
     # token, account data, credentials or proof through argument or env.
     $p=Start-Process -FilePath $File -ArgumentList $Arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -UseNewEnvironment -PassThru
@@ -85,7 +96,12 @@ function RunOwned([string]$File,[string[]]$Arguments,[int]$Timeout){
     } elseif ($Timeout -eq 0 -or !$p.HasExited) { throw 'Unable to verify process owner' }
     if ($Timeout -gt 0) {
         if (!$p.WaitForExit($Timeout*1000)) { $p.Kill(); throw 'Disposable installer/uninstaller timed out' }
-        Require ($p.ExitCode -eq 0) 'Disposable installer/uninstaller returned nonzero'
+        Write-Host ('Disposable phase ' + $Phase + ' returned exit code ' + $p.ExitCode)
+        if ($p.ExitCode -ne 0 -and $Phase -eq 'setup') {
+            $profiles=@(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction SilentlyContinue)
+            Write-Host ('Diagnostic: installed executable=' + (Test-Path -LiteralPath (Join-Path $installDir 'pidailey-desktop.exe') -PathType Leaf) + '; uninstaller=' + (Test-Path -LiteralPath (Join-Path $installDir 'uninstall.exe') -PathType Leaf) + '; disposable profile exists=' + ($profiles.Count -eq 1))
+        }
+        Require ($p.ExitCode -eq 0) ('Disposable phase failed: ' + $Phase)
     }
     return $p
 }
@@ -129,7 +145,7 @@ try {
     # Current-user NSIS install into this exact disposable path. /D= last,
     # and generated ProgramData staging path has no spaces.
     Require ($installDir -match '^[A-Za-z]:\\[A-Za-z0-9._\\-]+$') 'Unexpected NSIS install path'
-    $setup=RunOwned $copy @('/S',"/D=$installDir") 180
+    $setup=RunOwned 'setup' $copy @('/S',"/D=$installDir") 180
     $appExe=Join-Path $installDir 'pidailey-desktop.exe'
     $uninstallExe=Join-Path $installDir 'uninstall.exe'
     Require ((Test-Path -LiteralPath $appExe -PathType Leaf) -and (Test-Path -LiteralPath $uninstallExe -PathType Leaf)) 'Exact installed executable/uninstaller missing'
@@ -144,12 +160,12 @@ try {
     Require ($LASTEXITCODE -eq 0) 'Installed Tauri resource closure mismatch'
     $python = Join-Path $installDir 'windows-python\python.exe'
     $testCode = '"import sys,sqlite3,ctypes; assert sys.version_info[:3]==(3,13,17); assert sys.flags.isolated and sys.flags.no_site; assert sqlite3.connect('':memory:'').execute(''select 1'').fetchone()==(1,); assert ctypes.sizeof(ctypes.c_void_p)==8"'
-    $runtimeTest=RunOwned $python @('-I','-B','-c',$testCode) 30
+    $runtimeTest=RunOwned 'stdlib' $python @('-I','-B','-c',$testCode) 30
     Require ($runtimeTest.ExitCode -eq 0) 'Installed Python runtime smoke failed'
     Write-Host 'Installed exact Windows resource closure and offline embedded Python stdlib SQLite/ctypes verified'
     $profile=@(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
     Require ($profile.Count -eq 1 -and !$profile[0].Special) 'Disposable local profile not created'
-    $app=RunOwned $appExe @('--local-workspace-preview') 0
+    $app=RunOwned 'app' $appExe @('--local-workspace-preview') 0
     Require (!$app.HasExited -and $app.SessionId -eq (Get-Process -Id $PID).SessionId) 'App not in same interactive test desktop'
     $window=0L
     for($i=0;$i -lt 50;$i++){
@@ -174,7 +190,10 @@ try {
     Require ($visible.Count -eq 1 -and $visible[0] -eq $window) 'Unexpected visible Pidailey splash or ordinary window'
     Require ([PidaileySmokeNative]::RequestClose($window,[uint32]$app.Id)) 'Normal window close failed'
     Require ($app.WaitForExit(20000) -and $app.ExitCode -eq 0) 'Normal installed app exit did not return zero'
-    $uninstaller=RunOwned $uninstallExe @('/S') 180
+    $uninstaller=RunOwned 'uninstall' $uninstallExe @('/S') 180
+    # NSIS uninstallers may return from a wrapper before the copied
+    # uninstaller completes; require actual disappearance, bounded wait.
+    for($i=0;$i -lt 15 -and (Test-Path -LiteralPath $appExe);$i++){Start-Sleep -Seconds 1}
     Require (!(Test-Path -LiteralPath $appExe)) 'Uninstall did not remove installed executable'
     $passed=$true
 } finally {
@@ -182,7 +201,7 @@ try {
     # count as visual success. Hosted VM itself is ephemeral.
     foreach($p in @($helper,$app,$setup,$uninstaller)){StopOwnedProcess $p}
     if($rootCreated -and $credential -and (Test-Path -LiteralPath (Join-Path $installDir 'uninstall.exe') -PathType Leaf)) {
-        try { $null=RunOwned (Join-Path $installDir 'uninstall.exe') @('/S') 60 } catch { $cleaned=$false }
+        try { $null=RunOwned 'cleanup-uninstall' (Join-Path $installDir 'uninstall.exe') @('/S') 60 } catch { $cleaned=$false }
     }
     if($accountCreated){
         # Stop residue only if its owner SID is exactly the short-lived local user.

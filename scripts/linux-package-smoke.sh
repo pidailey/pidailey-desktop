@@ -79,11 +79,31 @@ if [[ "${1:-}" == --inside ]]; then
       kill -0 "$app" 2>/dev/null || exit 1
       if timeout 5s import -window "$window" "$profile/workspace.png" 2>/dev/null; then
         capture_ok=1
-        if caption=$(timeout 10s tesseract "$profile/workspace.png" stdout --psm 11 2>/dev/null); then ocr_ok=1; else ocr_ok=0; fi
-        normalized=$(printf '%s' "$caption" | tr '\n' ' ' | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ')
-        if grep -Fq 'sign in to pidailey' <<<"$normalized" &&
-           grep -Fq 'authenticate securely in your browser' <<<"$normalized" &&
-           ! grep -Eq 'local runs|create run|server workspace|verify your session' <<<"$normalized"; then
+        # Preserve the whole window in both recognition passes. Scaling
+        # and changing Tesseract segmentation addresses runner-version
+        # recognition differences without accepting partial sign-in text.
+        success=0; forbidden=0; normalized=""
+        passes=("$profile/workspace.png")
+        if timeout 5s convert "$profile/workspace.png" -colorspace gray -resize 200% -contrast-stretch 1%x1% "$profile/workspace-ocr.png" 2>/dev/null; then
+          passes+=("$profile/workspace-ocr.png")
+        fi
+        for frame in "${passes[@]}"; do
+          psm=11
+          [[ "$frame" == "$profile/workspace.png" ]] || psm=6
+            if caption=$(timeout 6s tesseract "$frame" stdout --psm "$psm" 2>/dev/null); then
+              ocr_ok=1
+              transcript=$(printf '%s' "$caption" | tr '\n' ' ' | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ')
+              normalized+=" $transcript"
+              if grep -Eq 'local runs|create run|server workspace|verify your session' <<<"$transcript"; then
+                forbidden=1
+              fi
+              if grep -Fq 'sign in to pidailey' <<<"$transcript" &&
+                 grep -Fq 'authenticate securely in your browser' <<<"$transcript"; then
+                success=1
+              fi
+            fi
+        done
+        if [[ "$success" == 1 && "$forbidden" == 0 ]]; then
           rendered=1;break
         fi
       fi
@@ -135,7 +155,7 @@ fi
 mode=${2:-ordinary}
 [[ "$mode" == ordinary || "$mode" == bundled-local ]] || exit 2
 if [[ "$mode" == bundled-local ]]; then
-  command -v import >/dev/null && command -v tesseract >/dev/null || exit 2
+  command -v import >/dev/null && command -v convert >/dev/null && command -v tesseract >/dev/null || exit 2
 fi
 deb=$(realpath "$1"); script=$(realpath "$0")
 source_root=$(python3 -B "$(dirname "$script")/verify-smoke-source.py")

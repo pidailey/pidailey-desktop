@@ -62,12 +62,28 @@ class ExactSmokeSource(unittest.TestCase):
         current = self.commit()
         with self.assertRaisesRegex(RuntimeError, "Non-smoke"):
             m.verify_revision(self.root, current, self.built)
-    def test_multiple_successors_denied(self):
+    def test_two_linear_smoke_only_successors(self):
         self.write("scripts/linux-package-smoke.sh", "first correction\n")
         self.commit()
         self.write("scripts/linux-package-smoke.sh", "second correction\n")
         current = self.commit()
-        with self.assertRaisesRegex(RuntimeError, "single-parent"):
+        clone = pathlib.Path(self.temp.name) / "shallow-three"
+        subprocess.run(["git", "clone", "-q", "--depth", "3", self.root.as_uri(), str(clone)], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        selected = m.select(clone, self.temp.name, current, self.built)
+        self.assertEqual(m.git(selected, "rev-parse", "HEAD").decode("ascii").strip(), self.built)
+    def test_three_successors_denied(self):
+        for i in range(3):
+            self.write("scripts/linux-package-smoke.sh", f"correction {i}\n")
+            current = self.commit()
+        with self.assertRaisesRegex(RuntimeError, "bounded smoke-only"):
+            m.verify_revision(self.root, current, self.built)
+    def test_intermediate_reverted_app_change_denied(self):
+        self.write("frontend/workflow-local.html", "intermediate application change\n")
+        self.commit()
+        self.write("frontend/workflow-local.html", "original application\n")
+        self.write("scripts/linux-package-smoke.sh", "corrected smoke\n")
+        current = self.commit()
+        with self.assertRaisesRegex(RuntimeError, "Non-smoke"):
             m.verify_revision(self.root, current, self.built)
     def test_dirty_or_mismatched_checkout_denied(self):
         self.write("scripts/linux-package-smoke.sh", "dirty\n")

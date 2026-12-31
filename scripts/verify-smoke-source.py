@@ -2,8 +2,9 @@
 """Select the verified build source for an installed-app smoke.
 
 This helper is only a provenance guard for disposable GitHub-hosted smoke jobs.
-It permits an exact build checkout, or a single direct successor containing
-ONLY reviewed smoke harness/test files (no app, resource or build changes).
+It permits an exact build checkout, or at most two linear smoke-only
+successors containing ONLY reviewed smoke harness/test files (no app,
+resource or build changes at either hop).
 The artifact verifier must already have verified the successful build run,
 repository, expected SHA, archive digest and installer digest.
 """
@@ -25,6 +26,7 @@ SMOKE_FILES = frozenset({
     "tests/test_smoke_source.py",
 })
 SHA = re.compile(r"[0-9a-f]{40}\Z")
+MAX_SMOKE_SUCCESSORS = 2
 
 def require(ok, message):
     if not ok:
@@ -42,16 +44,24 @@ def verify_revision(root, current, built):
     require(not git(root, "status", "--porcelain", "--untracked-files=no"), "Tracked smoke source is modified")
     if current == built:
         return False
-    # A direct single-parent successor only. Never treat arbitrary historic
-    # main, a different branch, or an unrelated ancestor as release-equivalent.
-    parents = git(root, "rev-list", "--parents", "-n", "1", current).decode("ascii").split()
-    require(parents == [current, built], "Not an exact single-parent smoke-only successor")
-    changes = git(root, "diff", "--name-status", "--no-renames", "-z", built, current).split(b"\0")
-    require(changes and changes[-1] == b"" and (len(changes)-1) % 2 == 0, "Invalid smoke diff")
-    rows = [(changes[i].decode("ascii"), changes[i+1].decode("ascii")) for i in range(0, len(changes)-1, 2)]
-    require(bool(rows) and len({path for _, path in rows}) == len(rows), "Empty or ambiguous smoke diff")
-    require(all(status in {"A", "M"} and path in SMOKE_FILES for status, path in rows), "Non-smoke source changed")
-    return True
+    # A bounded linear chain only; every individual hop, not merely the
+    # aggregate diff, must contain smoke-only changes. A reverted app
+    # change, merge, unrelated branch or older history is refused.
+    cursor = current
+    for _ in range(MAX_SMOKE_SUCCESSORS):
+        parents = git(root, "rev-list", "--parents", "-n", "1", cursor).decode("ascii").split()
+        require(len(parents) == 2 and parents[0] == cursor, "Not an exact single-parent smoke-only successor")
+        parent = parents[1]
+        require(bool(SHA.fullmatch(parent)), "Invalid parent identity")
+        changes = git(root, "diff", "--name-status", "--no-renames", "-z", parent, cursor).split(b"\0")
+        require(changes and changes[-1] == b"" and (len(changes)-1) % 2 == 0, "Invalid smoke diff")
+        rows = [(changes[i].decode("ascii"), changes[i+1].decode("ascii")) for i in range(0, len(changes)-1, 2)]
+        require(bool(rows) and len({path for _, path in rows}) == len(rows), "Empty or ambiguous smoke diff")
+        require(all(status in {"A", "M"} and path in SMOKE_FILES for status, path in rows), "Non-smoke source changed")
+        if parent == built:
+            return True
+        cursor = parent
+    raise RuntimeError("Not within bounded smoke-only successor depth")
 
 def select(root, runner_temp, current, built):
     if not verify_revision(root, current, built):
