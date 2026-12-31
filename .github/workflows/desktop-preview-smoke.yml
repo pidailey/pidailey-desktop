@@ -1,0 +1,51 @@
+name: Verify installed Linux desktop preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Exact successful desktop-build Actions run ID
+        required: true
+        type: string
+      expected_commit_sha:
+        description: Full 40-character commit SHA of that build
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: pidailey-desktop-preview-smoke
+  cancel-in-progress: false
+
+jobs:
+  linux-offline:
+    if: github.repository == 'pidailey/pidailey-desktop' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out smoke-test source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify exact Linux artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          EXPECTED_SHA: ${{ inputs.expected_commit_sha }}
+        shell: bash
+        run: python3 scripts/verify-linux-preview-artifact.py "$RUNNER_TEMP/pidailey-verified-linux"
+      - name: Install disposable X11 test dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool openbox x11-utils dbus-x11 iproute2
+      - name: Verify offline installed app window and Quit
+        shell: bash
+        run: |
+          mapfile -t packages < <(find "$RUNNER_TEMP/pidailey-verified-linux" -maxdepth 1 -type f -name '*.deb')
+          [[ ${#packages[@]} -eq 1 ]]
+          bash scripts/linux-package-smoke.sh "${packages[0]}"
