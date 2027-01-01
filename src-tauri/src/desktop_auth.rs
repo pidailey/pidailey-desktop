@@ -217,7 +217,35 @@ struct PendingReply { status:String }
 struct LogoutReply { ok:bool }
 
 struct Attempt { id:String, verifier:Zeroizing<String>, deadline:Instant }
-struct Session { token:Zeroizing<String>, account_id:String, expires_at:u64 }
+struct Session {
+    token:Zeroizing<String>, account_id:String,
+    // Server epoch is an immutable identity fence, not a PC-clock deadline.
+    expires_at:u64, deadline:Instant, local_expires_at:Option<u64>,
+}
+impl Session {
+    fn new(token:Zeroizing<String>,account_id:String,expires_at:u64,deadline:Instant)->Self {
+        Self{token,account_id,expires_at,deadline,local_expires_at:None}
+    }
+    fn remaining(&self)->Option<Duration>{self.deadline.checked_duration_since(Instant::now()).filter(|d|!d.is_zero())}
+    fn server_now(&self)->Result<u64,AuthError>{
+        // Conservative server-clock estimate derived from authenticated TTL.
+        let remaining=self.remaining().ok_or(AuthError::NotSignedIn)?;
+        self.expires_at.checked_sub(remaining.as_secs()).ok_or(AuthError::Invalid)
+    }
+    fn project_local_expiry(&mut self,local_now:u64)->Result<(u64,bool),AuthError>{
+        let remaining=self.remaining().ok_or(AuthError::NotSignedIn)?.as_secs();
+        if remaining==0{return Err(AuthError::NotSignedIn)}
+        let candidate=local_now.checked_add(remaining).ok_or(AuthError::Invalid)?;
+        // Local child processes use their own device epoch. A material clock
+        // change or tighter deadline invalidates the old generation. Small
+        // rounding variation is not a new session; native monotonic expiry
+        // and the actual server are still checked for every authority use.
+        let old=self.local_expires_at;
+        let changed=old.is_some_and(|e|e<=local_now||e.abs_diff(candidate)>2);
+        if old.is_none()||changed{self.local_expires_at=Some(candidate);}
+        Ok((self.local_expires_at.unwrap_or(candidate),changed))
+    }
+}
 pub struct DesktopAuth {
     client:Client,
     attempt:Option<Attempt>,
@@ -242,13 +270,16 @@ fn base64url_exact(s:&str,digits:usize,bytes:usize)->bool {
 fn current_unix()->Result<u64,AuthError> {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d|d.as_secs()).map_err(|_|AuthError::Invalid)
 }
-fn valid_expiry(expires_in:u64,expires_at:u64)->Result<bool,AuthError>{
-    let now=current_unix()?;
-    // The server sends exact epoch and relative TTL; tolerate only bounded
-    // clock skew, never more than the documented native session lifetime.
-    Ok(expires_in>0 && expires_in<=MAX_SESSION_SECONDS && expires_at>now
-       && expires_at<=now.saturating_add(MAX_SESSION_SECONDS+30)
-       && expires_at.saturating_sub(now).abs_diff(expires_in)<=30)
+// Trust only the pinned HTTPS server's bounded relative lifetime. Measure from
+// before the request, not receipt, so network delays cannot extend authority.
+fn expiry_shape(expires_in:u64,expires_at:u64)->bool{
+    expires_in>0 && expires_in<=MAX_SESSION_SECONDS && expires_at>expires_in
+}
+fn verified_deadline(started:Instant,expires_in:u64,expires_at:u64)->Result<Instant,AuthError>{
+    if !expiry_shape(expires_in,expires_at){return Err(AuthError::Invalid)}
+    let deadline=started.checked_add(Duration::from_secs(expires_in)).ok_or(AuthError::Invalid)?;
+    if deadline<=Instant::now(){return Err(AuthError::NotSignedIn)}
+    Ok(deadline)
 }
 fn parse<T:serde::de::DeserializeOwned>(response:Response)->Result<T,AuthError>{
     parse_bounded(response,MAX_RESPONSE)
@@ -291,7 +322,7 @@ impl DesktopAuth {
     pub fn has_pending(&self)->bool {self.attempt.as_ref().is_some_and(|a|Instant::now()<a.deadline)}
     pub fn snapshot(&self)->Option<&AccountSnapshot>{
         let session=self.session.as_ref()?;
-        if current_unix().ok()? >= session.expires_at{return None}
+        session.remaining()?;
         let (a,at)=self.verified.as_ref()?;
         (at.elapsed()<FRESH_FOR).then_some(a)
     }
@@ -302,7 +333,7 @@ impl DesktopAuth {
         let session=self.session.as_ref()?;
         let (_,checked)=self.verified.as_ref()?;
         let remaining=FRESH_FOR.checked_sub(checked.elapsed())?.as_secs()
-            .min(session.expires_at.checked_sub(current_unix().ok()?)?);
+            .min(session.remaining()?.as_secs());
         (remaining>0).then_some(remaining)
     }
     /// A native app-local path generated once by Rust, never from WebView.
@@ -340,7 +371,7 @@ impl DesktopAuth {
             .map_err(|_|AuthError::SavedSessionUnavailable)?;
         let gate=self.vault_gate()?;
         self.remembered_revision=None;self.restore_blocked=true;
-        gate.remember(session.token.as_str(),&session.account_id,account.revision,session.expires_at,current_unix()?)
+        gate.remember(session.token.as_str(),&session.account_id,account.revision,session.expires_at,session.server_now()?)
             .map_err(|_|AuthError::SavedSessionUnavailable)?;
         self.remembered_revision=Some(account.revision);self.restore_blocked=false;Ok(())
     }
@@ -351,11 +382,12 @@ impl DesktopAuth {
         if self.restore_blocked{return Ok(None)}
         self.attempt=None;self.verified=None;self.remembered_revision=None;self.clear_lifecycle();
         let gate=self.vault_gate()?;
-        let saved=match gate.restore(current_unix()?){
+        let saved=match gate.restore_for_verification(){
             Ok(Some(saved))=>saved,
             Ok(None)=>return Ok(None),
             Err(_)=>return Err(AuthError::SavedSessionUnavailable),
         };
+        let started=Instant::now();
         let reply=match self.fetch_status(saved.bearer.as_str()){
             Ok(reply)=>reply,
             Err(error) if matches!(error,AuthError::NotSignedIn|AuthError::Invalid)=>{
@@ -366,6 +398,7 @@ impl DesktopAuth {
             Err(error)=>return Err(error), // network outage: no authority; explicit retry only
         };
         let capability=reply.server_lifecycle_available;
+        let deadline=verified_deadline(started,reply.expires_in,reply.expires_at)?;
         let account=match validate_saved_status(&saved,reply){
             Ok(a)=>a,
             Err(error)=>{
@@ -376,7 +409,7 @@ impl DesktopAuth {
         };
         self.bump()?;
         self.remembered_revision=Some(account.revision);
-        self.session=Some(Session{token:saved.bearer,account_id:saved.account_id,expires_at:saved.expires_at});
+        self.session=Some(Session::new(saved.bearer,saved.account_id,saved.expires_at,deadline));
         self.verified=Some((account.clone(),Instant::now()));
         self.server_lifecycle_enabled=capability&&account.status=="approved"&&account.access=="full";
         Ok(Some(account))
@@ -454,6 +487,7 @@ impl DesktopAuth {
         #[derive(Serialize)]
         struct Proof<'a>{attempt:&'a str,verifier:&'a str}
         let body=Zeroizing::new(serde_json::to_string(&Proof{attempt:&attempt.id,verifier:attempt.verifier.as_str()}).map_err(|_|AuthError::Invalid)?);
+        let started=Instant::now();
         let response=self.client.post(format!("{ORIGIN}{EXCHANGE}"))
             .header(reqwest::header::CONTENT_TYPE,"application/json").body(body.as_str().to_owned())
             .send().map_err(|_|AuthError::Network)?;
@@ -470,8 +504,9 @@ impl DesktopAuth {
         self.attempt=None;
         let reply:ExchangeReply=parse(response)?;
         let token=Zeroizing::new(reply.token);
-        if !base64url_exact(&token,43,32)||!reply.account.valid()||!valid_expiry(reply.expires_in,reply.expires_at)?{return Err(AuthError::Invalid)}
-        self.session=Some(Session{token,account_id:reply.account.account_id.clone(),expires_at:reply.expires_at});
+        if !base64url_exact(&token,43,32)||!reply.account.valid(){return Err(AuthError::Invalid)}
+        let deadline=verified_deadline(started,reply.expires_in,reply.expires_at)?;
+        self.session=Some(Session::new(token,reply.account.account_id.clone(),reply.expires_at,deadline));
         self.verified=Some((reply.account.clone(),Instant::now()));
         Ok(LoginProgress::Verified(reply.account))
     }
@@ -479,7 +514,8 @@ impl DesktopAuth {
         let mut prior=if self.server_lifecycle_available(){self.lifecycle_pending.take()}else{None};
         self.clear_lifecycle();self.verified=None;
         let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
-        if current_unix()? >= session.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
+        if session.remaining().is_none(){self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
+        let started=Instant::now();
         let reply=match self.fetch_status(session.token.as_str()){
             Ok(reply)=>reply,
             Err(error)=>{
@@ -488,22 +524,28 @@ impl DesktopAuth {
             }
         };
         if !reply.account.valid()||reply.account.account_id!=session.account_id||reply.expires_at!=session.expires_at
-            ||!valid_expiry(reply.expires_in,reply.expires_at)? {
+            ||!expiry_shape(reply.expires_in,reply.expires_at) {
             self.invalidate_session()?;
             return Err(AuthError::Invalid)
         }
+        // Rechecks may only shorten the established monotonic lifetime.
+        let next_deadline=match verified_deadline(started,reply.expires_in,reply.expires_at){Ok(d)=>d,Err(e)=>{self.invalidate_session()?;return Err(e)}};
+        let session=self.session.as_mut().ok_or(AuthError::NotSignedIn)?;
+        session.deadline=session.deadline.min(next_deadline);
+        if session.remaining().is_none(){self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
         // A changed authoritative revision may continue in memory with the
         // current server grant, but never silently renew prior save consent.
         if self.remembered_revision.is_some_and(|old|old!=reply.account.revision){self.clear_if_configured()?;}
         self.server_lifecycle_enabled=reply.server_lifecycle_available&&reply.account.status=="approved"&&reply.account.access=="full";
-        if self.server_lifecycle_enabled&&prior.as_ref().is_some_and(|p|p.valid_authority(&reply.account.account_id,reply.account.revision,self.generation,current_unix().unwrap_or(u64::MAX))){self.lifecycle_pending=prior.take();}
+        if self.server_lifecycle_enabled&&prior.as_ref().is_some_and(|p|p.valid_authority(&reply.account.account_id,reply.account.revision,self.generation,self.session.as_ref().and_then(|s|s.server_now().ok()).unwrap_or(u64::MAX))){self.lifecycle_pending=prior.take();}
         self.verified=Some((reply.account.clone(),Instant::now()));
         Ok(reply.account)
     }
     pub fn verify_principal(&mut self)->Result<VerifiedPrincipal,AuthError>{
         let a=self.verify()?;
         if !a.has_workspace_access(){return Err(AuthError::NotSignedIn)}
-        let expires_at=self.session.as_ref().ok_or(AuthError::NotSignedIn)?.expires_at;
+        let (expires_at,rebased)=self.session.as_mut().ok_or(AuthError::NotSignedIn)?.project_local_expiry(current_unix()?)?;
+        if rebased{self.bump()?;self.clear_lifecycle();}
         Ok(VerifiedPrincipal{account_id:a.account_id,account_revision:a.revision,generation:self.generation,
             expires_at,access:a.access,agent_id:None})
     }
@@ -511,7 +553,7 @@ impl DesktopAuth {
     /// URI are constants; no remote content can select a path, token, or user.
     pub fn get_server_runs(&mut self)->Result<ServerRuns,AuthError>{
         let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
-        if current_unix()? >= session.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
+        if session.remaining().is_none(){self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
         if !self.snapshot().is_some_and(AccountSnapshot::has_workspace_access){return Err(AuthError::NotSignedIn)}
         let response=match self.client.get(format!("{ORIGIN}{SERVER_RUNS}")).bearer_auth(session.token.as_str()).send(){
             Ok(r)=>r,
@@ -527,7 +569,7 @@ impl DesktopAuth {
             Err(e)=>{self.verified=None;self.clear_lifecycle();return Err(e)}
         };
         if !runs.valid(){self.verified=None;self.clear_lifecycle();return Err(AuthError::Invalid)}
-        if current_unix()? >= self.session.as_ref().ok_or(AuthError::NotSignedIn)?.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
+        if self.session.as_ref().ok_or(AuthError::NotSignedIn)?.remaining().is_none(){self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
         if !self.snapshot().is_some_and(AccountSnapshot::has_workspace_access){self.verified=None;self.clear_lifecycle();return Err(AuthError::NotSignedIn)}
         Ok(runs)
     }
@@ -538,7 +580,7 @@ impl DesktopAuth {
     pub fn get_server_framework_runs(&mut self,pipeline:&str)->Result<ServerFrameworkRuns,AuthError>{
         let endpoint=framework_endpoint(pipeline).ok_or(AuthError::Invalid)?;
         let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
-        if current_unix()? >= session.expires_at{self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
+        if session.remaining().is_none(){self.invalidate_session()?;return Err(AuthError::NotSignedIn)}
         if !self.snapshot().is_some_and(AccountSnapshot::has_workspace_access){return Err(AuthError::NotSignedIn)}
         let response=match self.client.get(format!("{ORIGIN}{endpoint}")).bearer_auth(session.token.as_str()).send(){
             Ok(r)=>r,
@@ -553,9 +595,9 @@ impl DesktopAuth {
             Ok(r)=>r,
             Err(e)=>{self.verified=None;self.clear_lifecycle();return Err(e)}
         };
-        let now=current_unix()?;
+        let now=self.session.as_ref().ok_or(AuthError::NotSignedIn)?.server_now()?;
         if !runs.valid(pipeline,now){self.verified=None;self.clear_lifecycle();return Err(AuthError::Invalid)}
-        if now>=self.session.as_ref().ok_or(AuthError::NotSignedIn)?.expires_at{
+        if self.session.as_ref().ok_or(AuthError::NotSignedIn)?.remaining().is_none(){
             self.invalidate_session()?;return Err(AuthError::NotSignedIn)
         }
         if !self.snapshot().is_some_and(AccountSnapshot::has_workspace_access){self.verified=None;self.clear_lifecycle();return Err(AuthError::NotSignedIn)}
@@ -580,7 +622,7 @@ impl DesktopAuth {
         let reply:server_lifecycle::PrepareReply=parse(response).map_err(|_|AuthError::LifecycleReviewInvalid)?;
         if !self.server_lifecycle_available()||!fence.matches(epoch){return Err(AuthError::LifecycleReviewInvalid)}
         let mut nonce=[0u8;16];getrandom::fill(&mut nonce).map_err(|_|AuthError::Unavailable)?;
-        let pending=LifecyclePending::new(URL_SAFE_NO_PAD.encode(nonce),intent,reply,current_unix()?,account.account_id,account.revision,self.generation,epoch).ok_or(AuthError::LifecycleReviewInvalid)?;
+        let pending=LifecyclePending::new(URL_SAFE_NO_PAD.encode(nonce),intent,reply,self.session.as_ref().ok_or(AuthError::NotSignedIn)?.server_now()?,account.account_id,account.revision,self.generation,epoch).ok_or(AuthError::LifecycleReviewInvalid)?;
         if !pending.matches_visibility(fence,epoch){return Err(AuthError::LifecycleReviewInvalid)}
         let view=pending.view();self.lifecycle_pending=Some(pending);Ok(view)
     }
@@ -592,7 +634,7 @@ impl DesktopAuth {
         if !self.server_lifecycle_available()||!pending.matches_visibility(fence,epoch){return Err(AuthError::LifecycleReviewInvalid)}
         let body=pending.confirmed_body(&request).ok_or(AuthError::LifecycleReviewInvalid)?;
         let account=self.verify()?;
-        if !self.server_lifecycle_available()||!pending.valid_authority(&account.account_id,account.revision,self.generation,current_unix()?)||!pending.matches_visibility(fence,epoch){return Err(AuthError::LifecycleReviewInvalid)}
+        if !self.server_lifecycle_available()||!pending.valid_authority(&account.account_id,account.revision,self.generation,self.session.as_ref().ok_or(AuthError::NotSignedIn)?.server_now()?)||!pending.matches_visibility(fence,epoch){return Err(AuthError::LifecycleReviewInvalid)}
         let session=self.session.as_ref().ok_or(AuthError::NotSignedIn)?;
         if !pending.matches_visibility(fence,epoch){return Err(AuthError::LifecycleReviewInvalid)}
         let response=match self.client.post(format!("{ORIGIN}{LIFECYCLE_CONFIRM}")).bearer_auth(session.token.as_str()).header(reqwest::header::CONTENT_TYPE,"application/json").body(body.to_string()).send(){
@@ -631,7 +673,7 @@ impl DesktopAuth {
 }
 fn validate_saved_status(saved:&SavedSession,reply:StatusReply)->Result<AccountSnapshot,AuthError>{
     if !reply.account.valid()||reply.account.account_id!=saved.account_id||reply.account.revision!=saved.revision
-        ||reply.expires_at!=saved.expires_at||!valid_expiry(reply.expires_in,reply.expires_at)?{
+        ||reply.expires_at!=saved.expires_at||!expiry_shape(reply.expires_in,reply.expires_at){
         return Err(AuthError::Invalid)
     }
     Ok(reply.account)
@@ -643,13 +685,33 @@ mod tests {
         let mut auth=DesktopAuth::new().unwrap();
         assert!(!auth.session_recovery_pending());
         let id=URL_SAFE_NO_PAD.encode([1u8;16]);
-        auth.session=Some(Session{token:Zeroizing::new(URL_SAFE_NO_PAD.encode([2u8;32])),account_id:id.clone(),expires_at:current_unix().unwrap()+300});
+        auth.session=Some(Session::new(Zeroizing::new(URL_SAFE_NO_PAD.encode([2u8;32])),id.clone(),current_unix().unwrap()+300,Instant::now()+Duration::from_secs(300)));
         assert!(auth.session_recovery_pending());
         assert!(auth.snapshot().is_none());assert!(auth.verified_generation().is_none());assert!(!auth.server_lifecycle_available());
         auth.verified=Some((AccountSnapshot{account_id:id,email:"test@example.test".into(),status:"approved".into(),access:"full".into(),revision:1},Instant::now()-FRESH_FOR));
         assert!(auth.session_recovery_pending());assert!(auth.snapshot().is_none());
         auth.invalidate_session().unwrap();
         assert!(!auth.session_recovery_pending());assert!(auth.snapshot().is_none());
+    }
+    #[test]fn server_lifetime_is_independent_of_device_wall_clock(){
+        let started=Instant::now();let server_expiry=1_900_000_000;
+        let deadline=verified_deadline(started,600,server_expiry).unwrap();
+        let mut session=Session::new(Zeroizing::new(URL_SAFE_NO_PAD.encode([2u8;32])),URL_SAFE_NO_PAD.encode([1u8;16]),server_expiry,deadline);
+        assert!((server_expiry-600..=server_expiry-598).contains(&session.server_now().unwrap()));
+        let (first,changed)=session.project_local_expiry(1_000_000).unwrap();assert!(!changed);assert!((1_000_598..=1_000_600).contains(&first));
+        let (second,changed)=session.project_local_expiry(2_000_000_000).unwrap();assert!(changed);assert!((2_000_000_598..=2_000_000_600).contains(&second));
+        let later=verified_deadline(Instant::now(),1200,server_expiry).unwrap();session.deadline=session.deadline.min(later);assert_eq!(session.deadline,deadline);
+        assert!(verified_deadline(started,0,server_expiry).is_err());assert!(verified_deadline(started,28_801,server_expiry).is_err());
+        assert!(verified_deadline(Instant::now()-Duration::from_secs(10),5,server_expiry).is_err());
+        session.deadline=Instant::now()-Duration::from_secs(1);assert!(session.remaining().is_none());assert!(session.project_local_expiry(1_000_000).is_err());
+    }
+    #[test]fn exact_live_exchange_shape_accepts_no_local_clock_requirement(){
+        let token=URL_SAFE_NO_PAD.encode([9u8;32]);let id=URL_SAFE_NO_PAD.encode([7u8;16]);
+        let raw=json!({"token":token,"expires_in":28800,"expires_at":1_900_000_000u64,"account":{"account_id":id,"email":"fixture@example.invalid","status":"approved","access":"full","revision":1}});
+        let reply:ExchangeReply=serde_json::from_value(raw.clone()).unwrap();
+        assert!(reply.account.valid());assert!(base64url_exact(&reply.token,43,32));
+        assert!(verified_deadline(Instant::now(),reply.expires_in,reply.expires_at).is_ok());
+        let mut unexpected=raw;unexpected["admin_override"]=json!(true);assert!(serde_json::from_value::<ExchangeReply>(unexpected).is_err());
     }
     #[test]fn canonical_token_shapes(){assert!(base64url_exact(&URL_SAFE_NO_PAD.encode([0u8;32]),43,32));assert!(!base64url_exact(&format!("{}B","A".repeat(42)),43,32));assert!(!base64url_exact(&"A".repeat(22),43,32))}
     #[test]fn fixed_server_projection_requires_canonical_graph_order(){

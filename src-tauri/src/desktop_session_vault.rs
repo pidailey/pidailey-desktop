@@ -32,9 +32,12 @@ fn canonical(value: &str, len: usize, tail: &[u8]) -> bool {
     value.len()==len && value.bytes().all(|b| b.is_ascii_alphanumeric()||b==b'_'||b==b'-')
         && value.as_bytes().last().is_some_and(|b|tail.contains(b))
 }
-fn valid_record(bearer: &str, account_id: &str, revision: u64, expires_at: u64, now: u64) -> bool {
+fn valid_shape(bearer:&str,account_id:&str,revision:u64,expires_at:u64)->bool{
     canonical(bearer,BEARER_LEN,b"AEIMQUYcgkosw048") && canonical(account_id,ACCOUNT_LEN,b"AQgw")
-        && (1..=MAX_REVISION).contains(&revision)
+        && (1..=MAX_REVISION).contains(&revision) && expires_at>0
+}
+fn valid_record(bearer: &str, account_id: &str, revision: u64, expires_at: u64, now: u64) -> bool {
+    valid_shape(bearer,account_id,revision,expires_at)
         && expires_at.checked_sub(now).is_some_and(|left|left>0&&left<=MAX_LIFETIME)
 }
 fn encode(bearer:&str, account_id:&str, revision:u64, expires_at:u64, now:u64)->Result<Zeroizing<Vec<u8>>,VaultError>{
@@ -47,16 +50,22 @@ fn encode(bearer:&str, account_id:&str, revision:u64, expires_at:u64, now:u64)->
     data.extend_from_slice(bearer.as_bytes());
     Ok(data)
 }
-fn decode(data:&[u8],now:u64)->Result<SavedSession,VaultError>{
+fn decode_for_verification(data:&[u8])->Result<SavedSession,VaultError>{
     if data.len()!=WIRE_LEN||data[0]!=VERSION{return Err(VaultError::Invalid)}
     let expires_at=u64::from_be_bytes(data[1..9].try_into().map_err(|_|VaultError::Invalid)?);
     let revision=u64::from_be_bytes(data[9..17].try_into().map_err(|_|VaultError::Invalid)?);
     let account_id=std::str::from_utf8(&data[17..17+ACCOUNT_LEN]).map_err(|_|VaultError::Invalid)?;
     let bearer=std::str::from_utf8(&data[17+ACCOUNT_LEN..]).map_err(|_|VaultError::Invalid)?;
-    if !valid_record(bearer,account_id,revision,expires_at,now){return Err(VaultError::Invalid)}
+    if !valid_shape(bearer,account_id,revision,expires_at){return Err(VaultError::Invalid)}
     Ok(SavedSession{bearer:Zeroizing::new(bearer.to_owned()),account_id:account_id.to_owned(),revision,expires_at})
 }
 
+#[cfg(test)]
+fn decode(data:&[u8],now:u64)->Result<SavedSession,VaultError>{
+    let saved=decode_for_verification(data)?;
+    if !valid_record(saved.bearer.as_str(),&saved.account_id,saved.revision,saved.expires_at,now){return Err(VaultError::Invalid)}
+    Ok(saved)
+}
 trait Store {
     fn write(&self,data:&mut [u8])->Result<(),VaultError>;
     fn read(&self)->Result<Option<Zeroizing<Vec<u8>>>,VaultError>;
@@ -76,6 +85,7 @@ fn save_with(store:&impl Store,bearer:&str,account_id:&str,revision:u64,expires_
     if readback.as_slice()!=data.as_slice(){return Err(VaultError::Invalid)}
     Ok(())
 }
+#[cfg(test)]
 fn load_with(store:&impl Store,now:u64)->Result<Option<SavedSession>,VaultError>{
     let Some(data)=store.read()? else{return Ok(None)};
     decode(&data,now).map(Some)
@@ -358,6 +368,7 @@ impl GateLease{
         if let Err(error)=self.set(true){let _=self.set(false);let _=forget_with(store);return Err(error)}
         Ok(())
     }
+    #[cfg(test)]
     fn restore_with(&self,store:&impl Store,now:u64)->Result<Option<SavedSession>,VaultError>{
         if !self.allowed()?{return Ok(None)}
         match load_with(store,now){
@@ -377,7 +388,20 @@ impl GateLease{
     pub fn remember(&self,bearer:&str,account_id:&str,revision:u64,expires_at:u64,now:u64)->Result<(),VaultError>{
         self.remember_with(&OsStore,bearer,account_id,revision,expires_at,now)
     }
-    pub fn restore(&self,now:u64)->Result<Option<SavedSession>,VaultError>{self.restore_with(&OsStore,now)}
+    /// Reading encrypted credential metadata is not authentication. Do not
+    /// require a synchronized device clock. The caller must verify the exact
+    /// identity, revision and expiry against the live TLS backend before use.
+    pub fn restore_for_verification(&self)->Result<Option<SavedSession>,VaultError>{
+        if !self.allowed()?{return Ok(None)}
+        match OsStore.read(){
+            Ok(Some(data))=>match decode_for_verification(&data){
+                Ok(saved)=>Ok(Some(saved)),
+                Err(error)=>{self.forget_using(&OsStore)?;Err(error)},
+            },
+            Ok(None)=>{self.set(false)?;Ok(None)},
+            Err(error)=>Err(error),
+        }
+    }
     pub fn forget(&self)->Result<(),VaultError>{self.forget_using(&OsStore)}
 }
 
@@ -516,7 +540,7 @@ mod tests {
         assert_eq!(wire.len(),WIRE_LEN);let got=decode(&wire,1000).unwrap();
         assert_eq!(got.bearer.as_str(),b.as_str());assert_eq!(got.account_id,a);
         assert_eq!(got.revision,42);assert_eq!(got.expires_at,1600);
-        assert!(decode(&wire,1600).is_err());assert!(decode(&wire[..WIRE_LEN-1],1000).is_err());
+        assert!(decode(&wire,1600).is_err());assert!(decode_for_verification(&wire).is_ok());assert!(decode(&wire[..WIRE_LEN-1],1000).is_err());
         let mut invalid=wire;invalid[0]=0;assert!(decode(&invalid,1000).is_err());
     }
     #[test]fn invalid_token_account_revision_expiry_and_noncanonical_bits_rejected(){

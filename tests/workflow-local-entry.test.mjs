@@ -900,3 +900,10 @@ test('Settings opens from the visible signed-out and signed-in workspace without
  const calls=[];globalThis.__TAURI_INTERNALS__={async invoke(command,args){calls.push([command,args]);if(command==='local_workspace_state')return {authenticated:false,authPending:false};if(command==='native_settings')return {requested:true};throw Error(command);}};
  try{await import('../frontend/workflow-local.mjs?settings-entry');await turn();await ids['auth-settings'].emit('click');assert.deepEqual(calls.at(-1),['native_settings',{}]);doc.visibilityState='hidden';doc.listeners.visibilitychange?.();const count=calls.length;await ids['workspace-settings'].emit('click');assert.equal(calls.length,count);}finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
 });
+
+test('native pairing rejection remains visible rather than silently resetting to generic sign-in',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ let reply={authenticated:false,authPending:false,sessionRecoveryPending:false,authFailure:'The sign-in response is invalid. Start again.'};
+ globalThis.__TAURI_INTERNALS__={async invoke(command){if(command==='local_workspace_state')return structuredClone(reply);throw Error(command);}};
+ try{await import('../frontend/workflow-local.mjs?visible-auth-failure');await turn();assert.equal(ids['auth-detail'].textContent,'The sign-in response is invalid. Start again.');assert.equal(ids.workspace.hidden,true);assert.equal(ids['sign-in'].hidden,false);reply={...reply,authFailure:'untrusted secret-shaped text'};await ids['auth-refresh'].emit('click');await turn();assert.match(ids['auth-detail'].textContent,/Authenticate securely/);assert.doesNotMatch(ids['auth-detail'].textContent,/untrusted/);}finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});

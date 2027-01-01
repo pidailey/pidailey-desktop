@@ -111,7 +111,7 @@ function renderAuth(){
    detail=`Signed in as ${state.account.displayName}. This account does not currently have approved Workflow access.`;
  }else if(sessionNeedsRefresh){
    heading='Verify your session';
-   detail='Your previous workspace is hidden until Pidailey verifies your account. Refresh to continue.';
+   detail=state.authFailure||'Your previous workspace is hidden until Pidailey verifies your account. Refresh to continue.';
  }else if(!transport.available||!state.connected){
    heading='Workspace unavailable';
    detail='Open the installed Pidailey application to access your workspace. No account or run data has been loaded.';
@@ -120,10 +120,10 @@ function renderAuth(){
    detail='Sign in using your existing account. Compare the displayed pairing code before approving access, then return to Pidailey.';
  }else if(state.authPending){
    heading='Sign-in not completed';
-   detail='The pairing session expired or could not be verified. Refresh or start a new sign-in.';
+   detail=state.authFailure||'The pairing session expired or could not be verified. Refresh or start a new sign-in.';
  }else{
    heading='Sign in to Pidailey';
-   detail='Authenticate securely in your browser to open your private workspace.';
+   detail=state.authFailure||'Authenticate securely in your browser to open your private workspace.';
  }
  dom['auth-heading'].textContent=heading;
  dom['auth-detail'].textContent=detail;

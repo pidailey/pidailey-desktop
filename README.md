@@ -1,6 +1,6 @@
 # Pidailey Desktop
 
-The bundled Pidailey workspace is the only desktop interface from 0.1.2. Launch Pidailey normally on Windows, macOS or Linux; no flags or menu selection are required. The legacy `--local-workspace-preview` flag is an inert compatibility alias. Old web deep links no longer select a window. Workflow and Console remain independent live websites, not embedded desktop pages.
+The bundled Pidailey workspace is the only desktop interface from 0.1.2. Version 0.1.3 uses server-authoritative session TTL and a monotonic deadline; no PC/server wall-clock synchronization is required. A local expiry projection is generation-fenced and verified server access is still rechecked. Launch Pidailey normally on Windows, macOS or Linux; no flags or menu selection are required. The legacy `--local-workspace-preview` flag is an inert compatibility alias. Old web deep links no longer select a window. Workflow and Console remain independent live websites, not embedded desktop pages.
 
 ## Workspace
 

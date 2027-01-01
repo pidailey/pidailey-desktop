@@ -1,7 +1,7 @@
 //! Typed, local-only IPC for the exact bundled Workspace window. Tauri ACL
 //! independently denies scoped commands from all other webviews.
 //! Identity, paths and operation authority are derived natively, never from JS.
-use crate::{desktop_auth::{DesktopAuth, LoginProgress}, local_runtime_process,
+use crate::{desktop_auth::{AuthError, DesktopAuth, LoginProgress}, local_runtime_process,
     local_workspace_window};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -12,7 +12,7 @@ const ERROR: &str = "The local workspace is unavailable.";
 const PAIR_RATE: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct Bridge { inner: Arc<Mutex<Inner>>, lifecycle_visibility:Arc<crate::server_lifecycle::VisibilityFence>, pub(crate) mcp: crate::local_mcp_pair::PairState, pub(crate) agent_mcp: crate::local_agent_pair::AgentPairState, pub(crate) mcp_mode: Arc<Mutex<()>>, #[cfg(target_os="linux")] write_terminal:crate::sdk_handoff_write::WriteSessionState }
-struct Inner { auth: Option<DesktopAuth>, pair: Option<Pair>, last_poll: Option<Instant> }
+struct Inner { auth: Option<DesktopAuth>, pair: Option<Pair>, last_poll: Option<Instant>, auth_notice:Option<AuthError> }
 struct Pair { code:String, deadline:Instant }
 
 impl Bridge {
@@ -30,7 +30,7 @@ impl Bridge {
         if let (Some(auth),Some(base))=(auth.as_mut(),app_local){
             let _=auth.configure_session_vault(&base.join("desktop-session-vault").join(crate::desktop_session_vault::MARKER_NAME));
         }
-        Self{inner:Arc::new(Mutex::new(Inner{auth,pair:None,last_poll:None})),lifecycle_visibility:Arc::new(crate::server_lifecycle::VisibilityFence::default()),mcp:crate::local_mcp_pair::PairState::default(),agent_mcp:crate::local_agent_pair::AgentPairState::default(),mcp_mode:Arc::new(Mutex::new(())), #[cfg(target_os="linux")] write_terminal:crate::sdk_handoff_write::WriteSessionState::default()}
+        Self{inner:Arc::new(Mutex::new(Inner{auth,pair:None,last_poll:None,auth_notice:None})),lifecycle_visibility:Arc::new(crate::server_lifecycle::VisibilityFence::default()),mcp:crate::local_mcp_pair::PairState::default(),agent_mcp:crate::local_agent_pair::AgentPairState::default(),mcp_mode:Arc::new(Mutex::new(())), #[cfg(target_os="linux")] write_terminal:crate::sdk_handoff_write::WriteSessionState::default()}
     }
 }
 
@@ -74,18 +74,20 @@ fn account_view(a: &crate::desktop_auth::AccountSnapshot) -> Value {
 
 fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
     let mut inner=bridge.inner.lock().map_err(|_| ERROR.to_owned())?;
-    let Inner {auth,pair,last_poll}= &mut *inner;
+    let Inner {auth,pair,last_poll,auth_notice}= &mut *inner;
     let Some(auth)=auth.as_mut() else { return Ok(empty("Native authentication is unavailable.")); };
     if auth.has_pending() {
         let due=last_poll.is_none_or(|t| t.elapsed()>=PAIR_RATE);
         if due {
             *last_poll=Some(Instant::now());
             match auth.finish() {
-                Ok(LoginProgress::Verified(_)) => { *pair=None; *last_poll=None; }
+                Ok(LoginProgress::Verified(_)) => { *pair=None; *last_poll=None; *auth_notice=None; }
                 Ok(LoginProgress::Pending) => {}
                 Err(err) => {
                     if !auth.has_pending() { *pair=None; *last_poll=None; }
+                    *auth_notice=Some(err);
                     let mut view=empty(&err.to_string());
+                    view["authFailure"]=json!(err.to_string());
                     if let Some(p)=pair.as_ref().and_then(pending) {
                         view.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
                     }
@@ -101,16 +103,20 @@ fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
             return Ok(view);
         }
     } else { *pair=None; *last_poll=None; }
+    let had_session=auth.snapshot().is_some()||auth.session_recovery_pending();
     let principal=match auth.verify_principal() {
         Ok(p)=>p,
         Err(err)=>{
             bridge.cancel_mcp();
+            if had_session{*auth_notice=Some(err);}
             let mut view=empty(&err.to_string());
+            if let Some(notice)=auth_notice.as_ref(){view["authFailure"]=json!(if *notice==AuthError::NotSignedIn{"The desktop session ended. Sign in again.".to_owned()}else{notice.to_string()});}
             // A real verified pending account may sign out or request approval,
             // but must never be presented as having workspace access.
             if let (Some(a),Some(generation))=(auth.snapshot(),auth.verified_generation()) {
                 view["authenticated"]=json!(true);
-                view["workspaceAccess"]=json!(false);
+                view["workspaceAccess"]=json!(a.has_workspace_access());
+                view["serverFrameworkListAvailable"]=json!(a.has_workspace_access());
                 view["sessionGeneration"]=json!(generation);
                 view["freshForSeconds"]=json!(auth.fresh_for_seconds().unwrap_or(1));
                 view["account"]=account_view(a);
@@ -121,6 +127,7 @@ fn state_inner(bridge: &Bridge, app: &AppHandle) -> Result<Value,String> {
             return Ok(view);
         }
     };
+    *auth_notice=None;
     let view=auth.snapshot().map(account_view).ok_or_else(|| ERROR.to_owned())?;
     let mut output=json!({"authenticated":true,"authPending":false,"workspaceAccess":true,"serverFrameworkListAvailable":true,"serverLifecycleAvailable":auth.server_lifecycle_available(),"freshForSeconds":auth.fresh_for_seconds().unwrap_or(1),"account":view,
         "localAvailable":false,"canCreate":false,"retryAvailable":false,"mcpAvailable":false,"mcpTransport":null,"agentMcpAvailable":false,"cliAvailable":false,"cliWriteAvailable":false,"serverStatus":"online","runs":[]});
@@ -177,10 +184,11 @@ pub async fn native_login(window:WebviewWindow,state:State<'_,Bridge>)->Result<V
     let bridge=state.inner().clone();
     tauri::async_runtime::spawn_blocking(move||{
         let mut inner=bridge.inner.lock().map_err(|_|ERROR.to_owned())?;
-        let Inner {auth,pair,last_poll}= &mut *inner;
+        let Inner {auth,pair,last_poll,auth_notice}= &mut *inner;
         let auth=auth.as_mut().ok_or_else(||ERROR.to_owned())?;
         if auth.has_pending(){return pair.as_ref().and_then(pending).ok_or_else(||ERROR.to_owned());}
         bridge.cancel_mcp();
+        *auth_notice=None;
         let login=auth.start().map_err(|e|e.to_string())?;
         let Some(url)=approval_url(&login.approval_url) else {auth.cancel();return Err(ERROR.to_owned());};
         if open::that_detached(url.as_str()).is_err(){auth.cancel();return Err("Could not open the sign-in browser.".to_owned());}
@@ -199,7 +207,7 @@ pub async fn native_logout(window:WebviewWindow,state:State<'_,Bridge>)->Result<
         bridge.cancel_mcp();
         let mut inner=bridge.inner.lock().map_err(|_|ERROR.to_owned())?;
         bridge.cancel_mcp();
-        inner.pair=None; inner.last_poll=None;
+        inner.pair=None; inner.last_poll=None; inner.auth_notice=None;
         if let Some(auth)=inner.auth.as_mut(){auth.logout().map_err(|e|e.to_string())?;}
         Ok(empty("Sign in to access your workspace."))
     }).await.map_err(|_|ERROR.to_owned())?

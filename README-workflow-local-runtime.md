@@ -200,3 +200,7 @@ There is no automatic recovery, writable retry, journal disposal, or change to
 server mode. A previously verified account binding must be established before
 any future repair workflow can write the selected database. The current
 release does not claim to recover or migrate an interrupted database.
+
+## Session lifetime (0.1.3)
+
+TLS exchange and session responses must retain their strict schemas, canonical bearer/account, exact server epoch expiry and bounded TTL. A successful reply establishes a monotonic deadline measured from before the request; rechecks can only shorten it. The server-clock estimate from that deadline drives native Server review and metadata validation; physical device time is never compared to server time for authentication or resumption. A local child receives a device-relative expiry projected from the remaining verified monotonic lifetime; a material projection change bumps session generation before handing new authority to a child. Existing grants still require live native verification and exact generation. A saved vault record is structurally read only for explicit live server verification; expired or invalid server grants still fail closed. Safe fixed authentication errors are shown instead of silently returning to generic sign-in.
