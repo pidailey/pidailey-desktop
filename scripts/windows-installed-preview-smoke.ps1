@@ -100,7 +100,12 @@ function RunOwned([string]$Phase,[string]$File,[string[]]$Arguments,[int]$Timeou
     Write-Host ('Starting disposable phase: ' + $Phase)
     # Use new dummy profile and machine default environment; never pass CI
     # token, account data, credentials or proof through argument or env.
-    $p=Start-Process -FilePath $File -ArgumentList $Arguments -WorkingDirectory $root -Credential $credential -LoadUserProfile -UseNewEnvironment -PassThru
+    # Start-Process rejects an explicitly empty ArgumentList. The default
+    # app launch must actually contain zero arguments, not a placeholder.
+    $params=@{FilePath=$File;WorkingDirectory=$root;Credential=$credential;LoadUserProfile=$true;UseNewEnvironment=$true;PassThru=$true}
+    if (@($Arguments).Count -gt 0) { $params.ArgumentList=$Arguments }
+    else { Require ($Phase -eq 'app') 'Only normal app launch may omit arguments' }
+    $p=Start-Process @params
     # Retain the exact live .NET process handle immediately; the wrapper's
     # ExitCode can remain null for alternate-credential children. Never
     # reopen a PID after exit or infer success from installed files.

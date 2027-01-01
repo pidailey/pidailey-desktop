@@ -83,13 +83,19 @@ if [[ "${1:-}" == --inside ]]; then
         # and changing Tesseract segmentation addresses runner-version
         # recognition differences without accepting partial sign-in text.
         success=0; forbidden=0; normalized=""
-        passes=("$profile/workspace.png")
+        passes=("$profile/workspace.png"); modes=(11)
         if timeout 5s convert "$profile/workspace.png" -colorspace gray -resize 200% -contrast-stretch 1%x1% "$profile/workspace-ocr.png" 2>/dev/null; then
-          passes+=("$profile/workspace-ocr.png")
+          passes+=("$profile/workspace-ocr.png"); modes+=(6)
         fi
-        for frame in "${passes[@]}"; do
-          psm=11
-          [[ "$frame" == "$profile/workspace.png" ]] || psm=6
+        # Extra recognition pass for the centered sign-in text. Keep both
+        # full-window scans (including the forbidden run-action markers),
+        # and still require both exact positive strings in a single pass.
+        if timeout 5s convert "$profile/workspace.png" -gravity center -crop 60%x52%+0+0 +repage -colorspace gray -resize 200% -contrast-stretch 1%x1% "$profile/workspace-center.png" 2>/dev/null; then
+          passes+=("$profile/workspace-center.png"); modes+=(6)
+        fi
+        passes+=("$profile/workspace.png"); modes+=(3)
+        for idx in "${!passes[@]}"; do
+          frame=${passes[idx]}; psm=${modes[idx]}
             if caption=$(timeout 6s tesseract "$frame" stdout --psm "$psm" 2>/dev/null); then
               ocr_ok=1
               transcript=$(printf '%s' "$caption" | tr '\n' ' ' | tr '[:upper:]' '[:lower:]' | tr -s '[:space:]' ' ')
