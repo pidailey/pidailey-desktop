@@ -1,7 +1,7 @@
 [package]
 name = "pidailey-desktop"
-version = "0.1.1"
-description = "A native desktop window for Pidailey Workflow and Console"
+version = "0.1.2"
+description = "Pidailey native workspace"
 authors = ["Subhajit Maji"]
 edition = "2021"
 publish = false

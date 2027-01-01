@@ -25,13 +25,4 @@ test('local panels use the bundled font exclusively, with self-only CSP',()=>{
   assert.match(csp,/default-src 'none'/);
   assert.doesNotMatch(csp.replace("http://ipc.localhost",""),/https?:|unsafe-inline|unsafe-eval/);
 });
-test('Windows caption registers only a fixed embedded process font and frees it',()=>{
-  const native=read('src-tauri/src/windows_chrome.rs');
-  assert.match(native,/include_bytes!\("\.\.\/\.\.\/frontend\/fonts\/PidaileyUISans-Regular\.ttf"\)/);
-  assert.match(native,/CAPTION_FACE: &str = "Pidailey UI Sans"/);
-  assert.match(native,/AddFontMemResourceEx\(CAPTION_FONT\.as_ptr\(\)\.cast\(\), CAPTION_FONT\.len\(\) as u32, null_mut\(\), &mut count\)/);
-  assert.match(native,/impl Drop for CaptionFont[\s\S]*?RemoveFontMemResourceEx\(self\.0\)/);
-  assert.match(native,/if private_font \{ CAPTION_FACE \} else \{ "Segoe UI" \}/);
-  assert.match(native,/caption_font:CaptionFont::register\(\)/);
-  assert.doesNotMatch(native,/AddFontResource(?:Ex)?[AW]?\(/);
-});
+test('system-owned caption does not register or paint a custom font',()=>{assert.doesNotMatch(read('src-tauri/src/windows_chrome.rs'),/AddFont(?:Mem)?Resource|WM_PAINT|DwmExtendFrameIntoClientArea/);});

@@ -10,14 +10,14 @@ const read=(file)=>readFileSync(existsSync(resolve(root,file)) ? resolve(root,fi
 const prefs=read('src-tauri/src/desktop_preferences.rs');
 const main=read('src-tauri/src/main.rs');
 const panel=read('src-tauri/src/desktop_panel.rs');
-const controls=read('src-tauri/src/desktop_controls.rs');
+const controls=read('src-tauri/src/local_workspace_window.rs');
 
 test('hardware acceleration is read-only, transparent, and present in the existing Settings summary',()=>{
   assert.match(prefs,/fn hardware_acceleration_summary\(\) -> &'static str/);
   assert.match(prefs,/cfg!\(target_os = "windows"\)[\s\S]*?Hardware acceleration: Automatic \(default; uses GPU where supported\) · Actual GPU activity not measured/);
   assert.match(prefs,/Hardware acceleration: System-managed \(platform default\) · Actual GPU activity not measured/);
   assert.match(prefs,/format!\("Activity: \{activity\}\\nAppearance: \{appearance\}\\n\{\}\\n\{\}",hardware_acceleration_summary\(\),s\.notice\)/);
-  assert.match(controls,/self\.prefs\.summary\(\)/);
+  assert.match(controls,/prefs\.local_preview_summary\(\)/);
   assert.match(prefs,/fn hardware_acceleration_reports_policy_without_writing_or_detecting/);
 });
 

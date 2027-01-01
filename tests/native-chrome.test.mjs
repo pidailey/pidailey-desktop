@@ -105,70 +105,7 @@ test('native chrome and terminal cannot enlarge the remote WebView trust boundar
   }
 });
 
-test('one remote Windows child is bounded by native chrome and obeys the existing origin rules', () => {
-  const manifest = read('src-tauri/Cargo.toml');
-  const main = read('src-tauri/src/main.rs');
-  const facade = read('src-tauri/src/main_window.rs');
-  const chrome = read('src-tauri/src/windows_chrome.rs');
-  assert.match(manifest, /^tauri\s*=\s*\{[^\n]*"unstable"/m);
-  assert.match(main, /let initial_url\s*=\s*launch_gate\.initial_url\(state\.selected\(\)\)/);
-  assert.match(main, /WebviewBuilder::new\(\s*"main"\s*,\s*initial_url\s*\)/);
-  assert.match(main, /WebviewWindowBuilder::new\(\s*app\s*,\s*"main"\s*,\s*initial_url\s*\)/);
-  const saved = read('src-tauri/src/window_state.rs');
-  const policy = read('src-tauri/src/shell_policy.rs');
-  assert.match(saved, /enum SavedService\s*\{\s*Workflow\s*,\s*Console\s*,?\s*\}/);
-  assert.match(saved, /#\[serde\(deny_unknown_fields\)\]/);
-  assert.match(saved, /service:\s*SavedService/);
-  assert.match(saved, /SavedService::Workflow\s*=>\s*Self::Workflow/);
-  assert.match(saved, /SavedService::Console\s*=>\s*Self::Console/);
-  assert.match(policy, /Self::Workflow\s*=>\s*WORKFLOW/);
-  assert.match(policy, /Self::Console\s*=>\s*CONSOLE/);
-  assert.match(policy, /const WORKFLOW: &str = "https:\/\/workflow\.pidailey\.workers\.dev\/"/);
-  assert.match(policy, /const CONSOLE: &str = "https:\/\/console\.pidailey\.workers\.dev\/"/);
-  assert.equal((main.match(/\.add_child\s*\(/g) ?? []).length, 1);
-  assert.match(main, /host\.add_child\s*\(/);
-  assert.match(facade, /get_window\(\s*"main"\s*\)/);
-  assert.match(facade, /get_webview\(\s*"main"\s*\)/);
-  for (const method of ['url', 'navigate', 'reload']) {
-    assert.match(facade, new RegExp('\\bself\\.webview\\.' + method + '\\s*\\('));
-  }
-  assert.match(facade, /self\.webview\.set_bounds\s*\(/);
-  assert.doesNotMatch(main + facade, /\.auto_resize\s*\(\s*\)|\.set_auto_resize\s*\(\s*true\s*\)/);
-  const remote = main.slice(main.indexOf('WebviewBuilder::new'), main.indexOf('host.add_child'));
-  assert.ok(remote.length > 100, 'remote builder policy before host child creation');
-  assert.match(remote, /\.disable_drag_drop_handler\s*\(/);
-  assert.match(remote, /\.on_navigation\s*\(/);
-  assert.match(remote, /Service::from_url\s*\(\s*url\s*\)/);
-  assert.match(remote, /\.on_new_window\s*\(/);
-  assert.match(remote, /NewWindowResponse::Deny/);
-  assert.match(remote, /PageLoadEvent::Finished/);
-  assert.match(remote, /Service::from_url\s*\(\s*payload\.url\(\)\s*\)/);
-  assert.match(remote, /request_startup\s*\(/);
-  assert.doesNotMatch(remote, /open_sdk_terminal\s*\(/);
-  assert.match(main, /WindowEvent::ScaleFactorChanged/);
-  assert.match(main, /event_window\.layout\s*\(/);
-  // Native buttons are managed by Windows and preserve the DWM message chain.
-  for (const api of ['SetWindowSubclass','RemoveWindowSubclass','DefSubclassProc','DwmDefWindowProc','WM_NCDESTROY']) {
-    assert.match(chrome, new RegExp('\\b' + api + '\\b'));
-  }
-});
 
-test('the SDK launch is reachable from fixed native menu and caption-button actions only', () => {
-  const main = read('src-tauri/src/main.rs');
-  const chrome = read('src-tauri/src/windows_chrome.rs');
-  assert.match(main, /"terminal"\s*\|\s*"tray_terminal"\s*=>\s*\{/);
-  assert.match(main, /terminal::open_sdk_terminal\s*\(\s*\)/);
-  assert.match(chrome, /WM_COMMAND\s*=>\s*\{/);
-  assert.match(chrome, /BN_CLICKED[\s\S]*?TERMINAL_ID[\s\S]*?s\.terminal[\s\S]*?terminal::open_sdk_terminal\s*\(\s*\)/);
-  const dispatch = read('src-tauri/src/desktop_controls.rs');
-  assert.match(dispatch, /fn launch_terminal\(&self, app:\s*&AppHandle\)/);
-  assert.match(dispatch, /terminal::open_sdk_terminal\s*\(\s*\)/);
-  assert.match(dispatch, /Terminal\s*=>\s*self\.launch_terminal\(app\)/);
-  const allowed = ['main.rs','windows_chrome.rs','terminal.rs','desktop_controls.rs'].map(name => resolve(root, 'src-tauri/src', name));
-  for (const other of rust.filter(p => !allowed.includes(p))) {
-    assert.doesNotMatch(readFileSync(other,'utf8'), /\bopen_sdk_terminal\s*\(/);
-  }
-});
 
 test('the sole local panel renderer and action navigation have a closed trust boundary', () => {
   const panel = read('src-tauri/src/desktop_panel.rs');
@@ -211,68 +148,7 @@ test('the sole local panel renderer and action navigation have a closed trust bo
   assert.doesNotMatch(html, /<script\b|<iframe\b|\bon\w+\s*=|(?:src|href)\s*=\s*["']https?:/i);
 });
 
-test('autostart is inert until a native action activates a fixed service', () => {
-  const main = read('src-tauri/src/main.rs');
-  const idle = read('src-tauri/src/startup_idle.rs');
-  const page = read('frontend/startup-idle.html');
-  assert.match(idle, /fn initial_url\(&self, service: Service\)\s*->\s*WebviewUrl/);
-  assert.match(idle, /if self\.is_idle\(\)\s*\{\s*WebviewUrl::App\("startup-idle\.html"\.into\(\)\)\s*\}/);
-  assert.match(idle, /else\s*\{\s*WebviewUrl::External\(service\.url\(\)\)\s*\}/);
-  assert.match(idle, /url\.path\(\)\s*==\s*"\/startup-idle\.html"/);
-  for (const literal of ['url.query().is_none()', 'url.fragment().is_none()', 'url.username().is_empty()', 'url.password().is_none()', 'url.port().is_none()']) {
-    assert.ok(idle.includes(literal), literal);
-  }
-  assert.match(idle, /window\.navigate\(service\.url\(\)\)/);
-  assert.match(idle, /fn activate\(window: &MainWindow, desired: Option<Service>\)/);
-  assert.match(idle, /if !gate\.begin\(\)/);
-  assert.match(main, /if navigation_idle\.is_idle\(\)\s*\{\s*return navigation_idle\.permits_idle\(url\);\s*\}/);
-  assert.match(main, /if !popup_idle\.is_idle\(\)/);
-  assert.match(main, /startup_idle::activate\(window, service\)/);
-  assert.doesNotMatch(page, /<script\b|<iframe\b|<form\b|<input\b|\b(?:src|href)\s*=\s*["']https?:/i);
-  assert.doesNotMatch(idle, /\.eval\s*\(|\.initialization_script\s*\(|\.reload\s*\(/);
-});
 
-test('website downloads require one explicit native, same-origin, foreground approval', () => {
-  const main = read('src-tauri/src/main.rs');
-  const download = read('src-tauri/src/downloads.rs');
-  const callback = main.slice(main.indexOf('.on_download('), main.indexOf('.on_new_window(', main.indexOf('.on_download(')));
-  assert.match(callback, /view\.label\(\)\s*!=\s*"main"/);
-  assert.match(callback, /view\.url\(\)\.ok\(\)\.and_then\(\|url\| Service::from_url\(&url\)\)/);
-  assert.match(callback, /\.handle\(event,\s*service,\s*foreground\)/);
-  assert.match(callback, /unwrap_or\(false\)/);
-  assert.match(download, /APPROVAL_TTL:\s*Duration\s*=\s*Duration::from_secs\(90\)/);
-  assert.match(download, /let approval\s*=\s*self\.approval\.take\(\)/);
-  assert.match(download, /!foreground/);
-  assert.match(download, /current\s*==\s*grant\.service\s*&&\s*approved_url\(current, url\)/);
-  assert.match(download, /"https"\s*=>\s*Service::from_url\(url\)\s*==\s*Some\(service\)/);
-  assert.match(download, /"blob"\s*=>[\s\S]*?Service::from_url\(&inner\)\s*==\s*Some\(service\)/);
-  assert.match(download, /DownloadEvent::Requested\s*\{\s*url,\s*destination:\s*_\s*\}/);
-  assert.match(download, /DownloadEvent::Finished\s*\{\s*url,\s*path:\s*_,\s*success\s*\}/);
-  assert.doesNotMatch(download, /std::fs|File::create|println!|eprintln!|\.cookie_store\s*\(/);
-});
-
-test('the OS deep link accepts only two native fixed destinations, not remote navigation', () => {
-  const main = read('src-tauri/src/main.rs');
-  const deeplink = read('src-tauri/src/deep_link.rs');
-  const policy = read('src-tauri/src/shell_policy.rs');
-  assert.match(main, /tauri_plugin_single_instance::init\(/);
-  assert.match(main, /deep_link::argv\(/);
-  assert.match(main, /deep_link::Inbox/);
-  assert.match(main, /deep_link::opened\(/);
-  assert.match(deeplink, /matches!\(raw,\s*"pidailey:\/\/workflow"\s*\|\s*"pidailey:\/\/console"\)/);
-  assert.match(deeplink, /if args\.len\(\)\s*!=\s*2/);
-  assert.match(deeplink, /fixed\(args\[1\]\.as_ref\(\)\.to_str\(\)\?\)/);
-  assert.match(deeplink, /if urls\.len\(\)\s*!=\s*1/);
-  assert.match(deeplink, /pending:\s*Option<Service>/);
-  assert.doesNotMatch(deeplink, /\.emit\s*\(|\.eval\s*\(|\.navigate\s*\(|println!|eprintln!|std::fs/);
-  const nav = main.slice(main.indexOf('.on_navigation(', main.indexOf('let initial_url')), main.indexOf('.on_download(', main.indexOf('let initial_url')));
-  const popup = main.slice(main.indexOf('.on_new_window(', main.indexOf('let initial_url')), main.indexOf('.on_page_load(', main.indexOf('let initial_url')));
-  assert.match(nav, /Service::from_url\(url\)/);
-  assert.doesNotMatch(nav+popup, /deep_link::|parse_deep_link/);
-  assert.match(popup, /NewWindowResponse::Deny/);
-  assert.match(policy, /fn safe_https\(url:\s*&Url\)\s*->\s*bool\s*\{\s*url\.scheme\(\)\s*==\s*"https"/);
-  assert.match(policy, /fn external_destination[\s\S]*?if !safe_https\(url\)\s*\{\s*return None/);
-});
 
 
 test('superseded local panel actions cannot reverse a newer native choice', () => {
@@ -282,13 +158,13 @@ test('superseded local panel actions cannot reverse a newer native choice', () =
   assert.match(panel, /nav_state\.intent\.fetch_add\(1, Ordering::AcqRel\)/);
   assert.match(panel, /!state\.current\(instance\) \|\| !is_open_for\(&dispatch,profile\)/);
   assert.match(panel, /if !state\.latest\(intent\) \{ return \}/);
-  assert.match(main, /desktop_panel::invalidate_pending\(handle\)/);
+  assert.doesNotMatch(main,/open_fixed_service|WebviewUrl::External/);
 });
 
 test('bundled Windows caption only adjusts compositor colors and preserves the native frame', () => {
   const chrome = read('src-tauri/src/windows_chrome.rs');
   const local = read('src-tauri/src/local_workspace_window.rs');
-  const callback = chrome.slice(chrome.indexOf('unsafe extern "system" fn local_caption_proc'), chrome.indexOf('// Called on the native main thread, before showing'));
+  const callback = chrome.slice(chrome.indexOf('unsafe extern "system" fn local_caption_proc'));
   assert.match(callback, /WM_NCDESTROY[\s\S]*RemoveWindowSubclass[\s\S]*DefSubclassProc/);
   assert.match(callback, /WM_SETTINGCHANGE\|WM_THEMECHANGED\|WM_SYSCOLORCHANGE\|WM_DWMCOMPOSITIONCHANGED/);
   assert.match(callback, /require_local\(window\)\.is_err\(\)/);

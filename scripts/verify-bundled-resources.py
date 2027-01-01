@@ -3,7 +3,6 @@
 from __future__ import annotations
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -75,22 +74,7 @@ def specs(source: Path, platform: str) -> dict[str, dict[str, tuple[str, int | N
             "Invalid runtime pin closure")
     runtime["RUNTIME-SHA256SUMS"] = (digest(runtime_pin), len(runtime_pin))
 
-    static_pin = bounded(tauri / "local-workflow-static" / "manifest.json", 65536)
-    # Compare source manifest to the immutable Rust literal used by the app.
-    rust = bounded(tauri / "src" / "local_workflow_static.rs", 1024 * 1024).decode("utf-8")
-    literals = re.findall(r'pub const MANIFEST_SHA256: &str = "([a-f0-9]{64})";', rust)
-    require(literals == [digest(static_pin)], "Static manifest differs from compiled pin")
-    obj = json.loads(static_pin)
-    require(obj["schema"] == 1 and isinstance(obj["files"], dict), "Invalid static manifest")
-    assets = {}
-    for row in obj["files"].values():
-        name, sha, size = row["file"], row["sha256"], row["bytes"]
-        require(safe(name) and HEX.fullmatch(sha) and type(size) is int and 0 < size <= 32 * 1024**2
-                and name.lower() not in {n.lower() for n in assets}, "Invalid static asset pin")
-        assets[name] = (sha, size)
-    require("manifest.json" not in assets, "Static manifest name collision")
-    assets["manifest.json"] = (digest(static_pin), len(static_pin))
-    result = {"local-runtime": runtime, "local-workflow-static": assets}
+    result = {"local-runtime": runtime}
 
     if platform == "windows":
         pin = bounded(source / "scripts" / f"windows-python-{PYTHON_VERSION}.sha256", 32768).replace(b"\r\n", b"\n")
@@ -132,6 +116,8 @@ def inspect(root: Path, expected: dict[str, tuple[str, int | None]]) -> None:
 def verify(source: Path, resource_root: Path, platform: str, destination: Path | None = None):
     expected = specs(source, platform)
     ordinary(resource_root, True)
+    retired = resource_root / "local-workflow-static"
+    require(not retired.exists() and not retired.is_symlink(), "Retired website resources unexpectedly bundled")
     for directory, pins in expected.items():
         inspect(resource_root / directory, pins)
     if destination is not None:

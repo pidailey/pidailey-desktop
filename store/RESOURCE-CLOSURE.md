@@ -3,7 +3,7 @@
 Store build candidate must use source-pinned Windows interpreter preparation
 before Rust tests. Tauri 2.13.1 resolves the Windows resource directory to the
 directory containing the executable. In MSIX staging, the sibling trees
-local-workflow-static/, local-runtime/, windows-python/ must therefore be
+local-runtime/, windows-python/ must therefore be
 copied from the exact reviewed source, verified against the shipped static
 manifest and compiled pin, runtime manifest and immutable CPython member
 hash/size pins. Verify all three trees again after MakeAppx unpack. Reject

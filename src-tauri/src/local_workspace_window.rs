@@ -31,35 +31,6 @@ pub fn require_visible(window:&WebviewWindow)->Result<(), &'static str>{
     } else { Err("Local workspace is paused while hidden.") }
 }
 
-// Called only from the native menu, independently of the existing remote preview.
-static OPENING: AtomicBool=AtomicBool::new(false);
-pub fn open_from_menu(app:&tauri::AppHandle){
-    if OPENING.swap(true,Ordering::AcqRel){return;}
-    let handle=app.clone();
-    // Tauri/wry window construction may block on the Windows event loop.
-    // Never perform it synchronously inside the native menu callback.
-    tauri::async_runtime::spawn_blocking(move||{
-        struct Gate;
-        impl Drop for Gate {fn drop(&mut self){OPENING.store(false,Ordering::Release);}}
-        let _gate=Gate;
-        let _=open(&handle);
-    });
-}
-fn open(app: &tauri::AppHandle) -> tauri::Result<()> {
-    if let Some(window) = app.get_webview_window(LABEL) {
-        if require_local(&window).is_ok() {
-            window.show()?;
-            window.unminimize()?;
-            window.set_focus()?;
-            return Ok(());
-        }
-        window.close()?;
-        return Ok(());
-    }
-    build(app, true, None)?;
-    Ok(())
-}
-
 #[cfg(target_os="windows")]
 fn request_local_caption(app:&tauri::AppHandle){
     let handle=app.clone();
@@ -70,8 +41,7 @@ fn request_local_caption(app:&tauri::AppHandle){
     });
 }
 
-fn build(app:&tauri::AppHandle, visible:bool, startup:Option<Arc<crate::startup::Startup>>)->tauri::Result<WebviewWindow>{
-    let preview=startup.is_some();
+fn build(app:&tauri::AppHandle, visible:bool, startup:Arc<crate::startup::Startup>)->tauri::Result<WebviewWindow>{
     let window=WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App("workflow-local.html".into()))
         .title("Pidailey")
         .inner_size(1240.0, 780.0)
@@ -90,11 +60,9 @@ fn build(app:&tauri::AppHandle, visible:bool, startup:Option<Arc<crate::startup:
             if payload.event()==PageLoadEvent::Finished && exact_page(payload.url()) {
                 request_local_caption(window.app_handle());
             }
-            if let Some(gate)=startup.as_ref() {
-                if payload.event()==PageLoadEvent::Finished && exact_page(payload.url()) {
-                    gate.request();
-                    request_preview_reveal(window.app_handle());
-                }
+            if payload.event()==PageLoadEvent::Finished && exact_page(payload.url()) {
+                startup.request();
+                request_preview_reveal(window.app_handle());
             }
         })
         .build()?;
@@ -108,13 +76,13 @@ fn build(app:&tauri::AppHandle, visible:bool, startup:Option<Arc<crate::startup:
         }
         if matches!(event,WindowEvent::CloseRequested{..}|WindowEvent::Destroyed){
             if let Some(bridge)=handle.try_state::<crate::local_workspace_bridge::Bridge>(){bridge.cancel_mcp();}
-            if preview {handle.exit(0);}
+            handle.exit(0);
         }
     });
     Ok(window)
 }
 
-// Explicit cold preview only: no main window, remote service, monitor, tray,
+// Default bundled workspace: no remote service, monitor, tray,
 // notifications or download actions. Both windows use bundled exact origins.
 // Settings in this profile intentionally have no ordinary DesktopControls
 // instance (which owns remote monitors and actions). Reuse the native panel's
@@ -122,8 +90,8 @@ fn build(app:&tauri::AppHandle, visible:bool, startup:Option<Arc<crate::startup:
 static SETTINGS_OPENING:AtomicBool=AtomicBool::new(false);
 fn preview_settings_data(prefs:&crate::desktop_preferences::Preferences)->crate::desktop_panel::PanelData{
     crate::desktop_panel::PanelData{
-        settings:format!("{}\n\nOrdinary desktop startup registration: {}\nStartup changes are unavailable in the bundled preview.",prefs.local_preview_summary(),crate::desktop_autostart::status().label()),
-        notifications:"Remote notifications are disabled in this bundled preview. No pairing, resumption or background monitor is started here. Existing notification registrations are unchanged.".into(),
+        settings:format!("{}\n\nExisting desktop startup registration: {}\nStartup changes are unavailable in the bundled workspace.",prefs.local_preview_summary(),crate::desktop_autostart::status().label()),
+        notifications:"Remote notifications are unavailable in the bundled workspace. No pairing, resumption or background monitor is started here. Existing notification registrations are unchanged.".into(),
         about:format!("Pidailey Desktop\nVersion {} · {} {}\nCopyright © Subhajit Maji\nTypeface: Google Sans, SIL Open Font License 1.1\n\n{}",env!("CARGO_PKG_VERSION"),std::env::consts::OS,std::env::consts::ARCH,crate::desk_actions::update_status_text()),
         high_contrast:prefs.high_contrast(),
         ..Default::default()
@@ -195,7 +163,7 @@ pub fn setup_preview(app:&tauri::App)->tauri::Result<()> {
             if matches!(event,WindowEvent::CloseRequested { .. }){handle.exit(0);}
         });
     } else {gate.finish();}
-    let result=build(app.handle(),splash.is_none(),Some(gate.clone()));
+    let result=build(app.handle(),splash.is_none(),gate.clone());
     if let Err(err)=result {
         gate.finish();
         if let Some(splash)=splash {let _=splash.destroy();}

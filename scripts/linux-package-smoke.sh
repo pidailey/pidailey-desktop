@@ -12,7 +12,7 @@ isolated() {
 if [[ "${1:-}" == --inside ]]; then
   [[ $# -eq 4 && $(id -u) != 0 ]]
   mode=$4
-  [[ "$mode" == ordinary || "$mode" == bundled-local ]]
+  [[ "$mode" == bundled-local ]]
   isolated || { echo "Network isolation unavailable"; exit 1; }
   profile=$2; binary=$3
   [[ -d "$profile" && -x "$binary" ]]
@@ -38,7 +38,7 @@ if [[ "${1:-}" == --inside ]]; then
   launch=("$binary")
   title_pattern="^Pidailey .*Server"
   if [[ "$mode" == bundled-local ]]; then
-    launch+=(--local-workspace-preview)
+     # The default launch must render the bundled workspace.
     title_pattern="^Pidailey$"
   fi
   "${launch[@]}" >"$profile/app.log" 2>&1 & app=$!
@@ -152,8 +152,8 @@ if [[ "${1:-}" == --inside ]]; then
   echo "Quit did not complete"; exit 1
 fi
 [[ $# -ge 1 && $# -le 2 && -f "$1" && "$1" == *.deb ]] || exit 2
-mode=${2:-ordinary}
-[[ "$mode" == ordinary || "$mode" == bundled-local ]] || exit 2
+mode=${2:-bundled-local}
+[[ "$mode" == bundled-local ]] || exit 2
 if [[ "$mode" == bundled-local ]]; then
   command -v import >/dev/null && command -v convert >/dev/null && command -v tesseract >/dev/null || exit 2
 fi

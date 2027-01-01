@@ -52,7 +52,7 @@ device profiling.
   check navigation in both directions, rapid switching, keyboard focus and
   scroll restoration after resize/zoom; check narrow window layout, progress
   updates, popovers/drawers/modal focus, startup and offline recovery.
-- For Windows corners, use [device QA checklist](README-windows-corners.md).
+- For Windows corners, use [native desktop acceptance checklist](README-desktop-enhancements.md).
 - Profile startup, active scrolling, visible idle and tray idle before and
   after with the same device, OS/runtime, content and power mode; record
   frame-time distributions and dropped frames, actual GPU activity, CPU and

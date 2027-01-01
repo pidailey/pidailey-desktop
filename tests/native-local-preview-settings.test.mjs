@@ -31,7 +31,7 @@ test('native menu opens on demand with exact local preference callbacks; no noti
  assert.match(section,/desktop_autostart::status\(\)/);
  assert.match(section,/desk_actions::update_status_text\(\)/);
  assert.doesNotMatch(section,/set_registered|Monitor::start|build_tray|browser_open|open_fixed_service|native_login|\.navigate\(|reqwest/);
- assert.match(local,/Startup changes are unavailable in the bundled preview/);
+ assert.match(local,/Startup changes are unavailable in the bundled workspace/);
  assert.match(local,/No pairing, resumption or background monitor is started here/);
  assert.match(prefs,/Background website monitoring: not started in this profile/);
  assert.match(prefs,/Actual GPU activity not measured/);

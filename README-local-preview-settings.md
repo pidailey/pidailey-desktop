@@ -1,9 +1,8 @@
-# Standalone bundled preview settings
+# Native workspace settings
 
-In the cold `--local-workspace-preview` profile, the native **Pidailey →
+On normal app launch, the native **Pidailey →
 Settings** menu (Ctrl/Command+Shift+S) opens a separate bundled window. About
-is available from the same menu. The ordinary remote preview's native
-settings remain unchanged.
+is available from the same menu. There is no alternate embedded web profile.
 
 The local profile reuses the established OLED Google Sans stylesheet,
 keyboard/contrast/reduced-motion design, local navigation reducer and
@@ -17,8 +16,7 @@ account authentication and grant no Workflow/agent access.
 
 Hardware acceleration remains automatic/system-managed by the platform;
 actual GPU activity has not been measured. OS registration is shown
-read-only because the existing registration would launch the ordinary
-network-enabled profile. Background website monitoring and remote
+read-only because changing OS startup has not been revalidated for the native-only workspace. Background website monitoring and remote
 notification pairing are not started. About reports current version,
 platform, copyright and the compiled native updater trust preflight
 without network access; no update is installed. No extra Tauri permission,

@@ -39,7 +39,7 @@ test('the packaged desktop window exposes no privileged remote capability', () =
   assert.deepEqual([...build.matchAll(/"([a-z_]+)"/g)].map(m=>m[1]),commands);
   assert.equal(config.app.security.assetProtocol?.enable ?? false, false);
   // Installer registration only. The runtime never loads the deep-link plugin.
-  assert.deepEqual(config.plugins, {'deep-link': { desktop: { schemes: ['pidailey'] } }});
+  assert.equal(config.plugins, undefined);
   assert.equal(config.app.security.dangerousDisableAssetCspModification ?? false, false);
 
   const sources = filesUnder(join(root, 'src-tauri/src'))
@@ -71,31 +71,16 @@ test('the packaged desktop window exposes no privileged remote capability', () =
   assert.match(manifest, /^tauri-plugin-single-instance\s*=\s*\{\s*version\s*=\s*"=2\.5\.5",\s*default-features\s*=\s*false\s*\}$/m);
 });
 
-test('the native window opens the original fixed live origins and denies popups', () => {
-  const main = read('src-tauri/src/main.rs');
-  const policy = read('src-tauri/src/shell_policy.rs');
-  const updater = read('src-tauri/src/updates.rs');
-  for (const name of ['workflow', 'console']) {
-    const domain = `${name}.pidailey.workers.dev`;
-    assert.ok(policy.includes(`https://${domain}/`), `shell policy fixes ${domain}`);
-    assert.ok(updater.includes(`https://${domain}`), `monitor fixes ${domain}`);
-  }
-  // Native navigation is routed through exact host/HTTPS checks, not a
-  // substring match or open arbitrary URL input. Native popups are denied.
-  assert.match(policy, /match\s+url\.host_str\(\)\?/);
-  assert.match(policy, /url\.scheme\(\)\s*==\s*"https"/);
-  assert.match(policy, /url\.port_or_known_default\(\)\s*==\s*Some\(443\)/);
-  const idle = read('src-tauri/src/startup_idle.rs');
-  assert.match(main, /launch_gate\.initial_url\(state\.selected\(\)\)/);
-  assert.match(idle, /WebviewUrl::External\(service\.url\(\)\)/);
-  assert.match(main, /\.on_navigation\(/);
-  assert.match(main, /\.on_new_window\(/);
-  assert.match(main, /NewWindowResponse::Deny/);
-  assert.match(main, /\.devtools\(false\)/);
-  assert.match(policy, /is_authorization_navigation/);
-  assert.match(main, /browser_open\(&state\.selected\(\)\.url\(\)\)/);
+test('native-only source constructs only bundled local windows and denies remote navigation',()=>{
+ const sources=filesUnder(join(root,'src-tauri/src')).filter(path=>path.endsWith('.rs')).map(path=>readFileSync(path,'utf8')).join('\n');
+ const main=read('src-tauri/src/main.rs'),local=read('src-tauri/src/local_workspace_window.rs');
+ assert.match(main,/local_workspace_window::setup_preview\(app\)/);
+ assert.doesNotMatch(sources,/WebviewUrl::External|\.navigate\s*\(/);
+ assert.match(local,/WebviewUrl::App\("workflow-local.html"\.into\(\)\)/);
+ assert.match(local,/\.on_navigation\(exact_page\)/);
+ assert.match(local,/NewWindowResponse::Deny/);
+ assert.match(local,/\.devtools\(false\)/);
 });
-
 test('local fallback is static and has no credential forms or remote script', () => {
   assert.equal(config.build.devUrl, undefined);
   assert.equal(config.app.security.csp.split(';').map(v => v.trim()).includes("default-src 'none'"), true);
@@ -127,45 +112,11 @@ test('package, native manifest and lock are consistently pinned with desktop ico
   assert.ok(config.bundle.icon.some(path => path.endsWith('.icns')));
 });
 
-test('deployment checks use bounded, credential-free foreground transport', () => {
-  const updater = read('src-tauri/src/updates.rs');
-  const interval = Number(updater.match(/CHECK_INTERVAL:\s*Duration\s*=\s*Duration::from_secs\((\d+)\)/)?.[1]);
-  assert.ok(interval >= 30 && interval < 120, 'foreground check has a bounded low-frequency interval');
-  assert.match(updater, /\.begin_poll\(Instant::now\(\),\s*interval\)/);
-  assert.match(updater, /\.redirect\(Policy::none\(\)\)/);
-  assert.match(updater, /\.timeout\(REQUEST_TIMEOUT\)/);
-  assert.match(updater, /\.head\(format!\("\{origin\}\/healthz"\)\)/);
-  assert.match(updater, /x-pidailey-ui-revision/);
-  assert.match(updater, /Reachability::Connected/);
-  assert.match(updater, /Reachability::Unreachable/);
-  assert.match(updater, /Reachability::Paused/);
-  assert.match(updater, /record_probe\(&result,\s*Instant::now\(\),\s*still_active,\s*epoch\)/);
-  assert.match(updater, /record_health\(result\.reachability,\s*active\)/);
-  assert.match(updater, /Condvar/);
-  assert.match(updater, /RESUME_MIN_INTERVAL/);
-  assert.match(updater, /signal\.wait\(wake_generation/);
-  const idleInterval = Number(updater.match(/IDLE_EVENT_RECHECK:\s*Duration\s*=\s*Duration::from_secs\((\d+)\)/)?.[1]);
-  assert.ok(idleInterval >= 20 && idleInterval <= 60);
-  assert.match(updater, /MAX_BACKOFF_SECS:\s*u64\s*=\s*300/);
-  assert.match(updater, /fn set_resource_saving\(/);
-  assert.match(updater, /fn diagnostics_text\(/);
-  assert.match(updater, /signal\.wait\(wake_generation, IDLE_EVENT_RECHECK\)/);
-  assert.match(updater, /\.take\(ROOT_LIMIT\s*\+\s*1\)/);
-  assert.match(updater, /window\.is_visible\(\)/);
-  assert.match(updater, /window\.is_focused\(\)/);
-  assert.match(updater, /window\.is_minimized\(\)/);
-  assert.match(updater, /still_foreground\(\)/);
-  assert.match(updater, /allow_fallback\s*&&\s*still_foreground\(\)/);
-  assert.doesNotMatch(updater, /\.reload\s*\(|\.navigate\s*\(|\.eval\s*\(/);
-  assert.doesNotMatch(updater, /\.(?:basic_auth|bearer_auth|cookie_store)\s*\(/);
-  const reqwest = manifest.match(/^reqwest\s*=\s*\{[^\n]+\}/m)?.[0];
-  assert.ok(reqwest);
-  assert.match(reqwest, /default-features\s*=\s*false/);
-  assert.match(reqwest, /"blocking"/);
-  assert.match(reqwest, /"rustls-tls"/);
-  assert.doesNotMatch(reqwest, /"cookies"/);
+test('no website monitor or notification worker starts with the desktop',()=>{
+ const main=read('src-tauri/src/main.rs');
+ assert.doesNotMatch(main,/Monitor::start|build_tray|notice_monitor|WebviewUrl::External/);
+ assert.equal(existsSync(join(root,'src-tauri/src/updates.rs')),false);
 });
-
 test('CI only builds local desktop packages and uploads scoped artifacts', () => {
   const source = read('.github/workflows/desktop-build.yml');
   assert.match(source, /^permissions:\s*(?:\n[ \t]+contents:\s*read|\{\s*contents:\s*read\s*\})/m);
@@ -245,13 +196,12 @@ test('native notifications remain opt-in, scoped and independent of remote IPC',
   assert.match(source, /pub fn resume_saved\(/);
   assert.match(source, /\.bearer_auth\(bearer\)/);
   assert.doesNotMatch(source, /std::fs|File::create|cookie_store|println!|eprintln!/);
-  assert.match(main, /notification_toggle/);
-  assert.match(main, /Open Workflow for pairing/);
-  assert.match(main, /notice_monitor\.stop\(\)/);
+  assert.doesNotMatch(main, /notification_toggle|notice_monitor/);
+  assert.match(main, /#\[cfg\(test\)\]\s*mod notifications;/);
 });
 
 test('native launch screen is bundled, animated, local-only and bounded', () => {
-  const main = read('src-tauri/src/main.rs');
+  const main = read('src-tauri/src/local_workspace_window.rs');
   const policy = read('src-tauri/src/shell_policy.rs');
   const state = read('src-tauri/src/startup.rs');
   const splash = read('frontend/splash.html');
@@ -267,10 +217,10 @@ test('native launch screen is bundled, animated, local-only and bounded', () => 
   assert.doesNotMatch(css, /url\(\s*['"]?https?:/i);
   assert.match(main, /WebviewUrl::App\("splash\.html"\.into\(\)\)/);
   assert.match(main, /\.disable_javascript\(\)/);
-  assert.match(main, /\.on_navigation\(startup_url\)/);
-  assert.match(main, /\.visible\(splash\.is_none\(\)\s*&&\s*!auto_launch\)/);
+  assert.match(main, /\.on_navigation\(crate::shell_policy::startup_url\)/);
+  assert.match(main, /build\(app.handle\(\),splash.is_none\(\),gate.clone\(\)\)/);
   assert.match(main, /PageLoadEvent::Finished/);
-  assert.match(main, /request_startup\(window\.app_handle\(\)\)/);
+  assert.match(main, /request_preview_reveal\(window\.app_handle\(\)\)/);
   assert.match(main, /splash\.destroy\(\)/);
   assert.match(state, /STARTUP_LIMIT: Duration = Duration::from_secs\(12\)/);
   assert.match(state, /wait_timeout_while/);

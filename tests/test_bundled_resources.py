@@ -1,6 +1,5 @@
 import hashlib
 import importlib.util
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -19,20 +18,10 @@ class ResourceClosure(unittest.TestCase):
     def fixture(self, root):
         tauri = root / "src-tauri"
         runtime = tauri / "local-runtime"
-        static = tauri / "local-workflow-static"
         runtime.mkdir(parents=True)
-        static.mkdir()
-        (tauri / "src").mkdir()
         blob = b"fixture-runtime"
         (runtime / "runtime_entry.py").write_bytes(blob)
         (runtime / "RUNTIME-SHA256SUMS").write_text(f"{sha(blob)}  runtime_entry.py\n", encoding="ascii")
-        page = b"fixture-static"
-        (static / "index.html").write_bytes(page)
-        pin = json.dumps({"schema":1,"files":{"/index.html":{
-            "file":"index.html","bytes":len(page),"sha256":sha(page)}}}).encode()
-        (static / "manifest.json").write_bytes(pin)
-        (tauri / "src" / "local_workflow_static.rs").write_text(
-            f'pub const MANIFEST_SHA256: &str = "{sha(pin)}";\n')
         return tauri
 
     def test_exact_closure_and_recopy_denied(self):
@@ -41,8 +30,8 @@ class ResourceClosure(unittest.TestCase):
             tauri = self.fixture(root)
             target = root / "installed"
             target.mkdir()
-            self.assertEqual(mod.verify(root, tauri, "linux", target), 4)
-            self.assertEqual(mod.verify(root, target, "linux"), 4)
+            self.assertEqual(mod.verify(root, tauri, "linux", target), 2)
+            self.assertEqual(mod.verify(root, target, "linux"), 2)
             with self.assertRaisesRegex(ValueError, "already exists"):
                 mod.verify(root, tauri, "linux", target)
 
@@ -64,13 +53,12 @@ class ResourceClosure(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Incomplete resource"):
                 mod.verify(root, tauri, "linux")
 
-    def test_static_pin_must_match_rust_literal(self):
+    def test_retired_website_assets_are_rejected(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             tauri = self.fixture(root)
-            pin = tauri / "local-workflow-static" / "manifest.json"
-            pin.write_bytes(pin.read_bytes() + b" ")
-            with self.assertRaisesRegex(ValueError, "compiled pin"):
+            (tauri / "local-workflow-static").mkdir()
+            with self.assertRaisesRegex(ValueError, "Retired website resources"):
                 mod.verify(root, tauri, "linux")
 
     def test_symlink_denied_if_supported(self):

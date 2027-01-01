@@ -1,7 +1,6 @@
 {
   "bundle": {
     "resources": [
-      "local-workflow-static/",
       "local-runtime/",
       "windows-python/"
     ]

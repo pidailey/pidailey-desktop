@@ -192,7 +192,7 @@ try {
     Write-Host 'Installed exact Windows resource closure and offline embedded Python stdlib SQLite/ctypes verified'
     $profile=@(Get-CimInstance Win32_UserProfile -Filter "SID='$sid'")
     Require ($profile.Count -eq 1 -and !$profile[0].Special) 'Disposable local profile not created'
-    $app=RunOwned 'app' $appExe @('--local-workspace-preview') 0
+    $app=RunOwned 'app' $appExe @() 0
     Require (!$app.HasExited -and $app.SessionId -eq (Get-Process -Id $PID).SessionId) 'App not in same interactive test desktop'
     $window=0L
     for($i=0;$i -lt 50;$i++){
