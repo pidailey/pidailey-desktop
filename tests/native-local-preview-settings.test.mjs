@@ -46,3 +46,12 @@ test('static profile markup uses unique section IDs and valid aria bindings',()=
  assert.match(html,/Hardware acceleration/);
  assert.match(html,/actual GPU activity is not measured/);
 });
+
+test('Windows and Linux hide the native menu; both UI states open exact nonsecret settings only',()=>{
+ const main=read('src-tauri/src/local_workspace_window.rs'),bridge=read('src-tauri/src/local_workspace_bridge.rs'),page=read('frontend/workflow-local.html');
+ assert.match(main,/#\[cfg\(not\(target_os="macos"\)\)\]\s*let _=window.hide_menu\(\);/);
+ assert.match(main,/#\[cfg\(target_os="macos"\)\][\s\S]*app.set_menu/);
+ assert.match(bridge,/pub async fn native_settings\(window:WebviewWindow\)[\s\S]*require_visible\(&window\)/);
+ assert.match(bridge,/preview_settings\(app,prefs.inner\(\).clone\(\),crate::desktop_panel::Section::Settings\)/);
+ assert.match(page,/id="auth-settings"/);assert.match(page,/id="workspace-settings"/);
+});

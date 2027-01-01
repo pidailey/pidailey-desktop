@@ -25,6 +25,7 @@
     "allow-native-session-remember",
     "allow-native-session-forget",
     "allow-native-cli-write-request",
+    "allow-native-settings",
     "allow-native-mcp-start",
     "allow-native-mcp-status",
     "allow-native-mcp-decide",

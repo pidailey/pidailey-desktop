@@ -11,7 +11,7 @@ import {
 const $=id=>document.getElementById(id);
 const dom=Object.fromEntries([
   'auth','auth-heading','auth-detail','pairing-display','pairing-code','pairing-countdown',
-  'sign-in','session-resume','auth-vault','auth-vault-detail','auth-session-action','auth-vault-status','workspace-vault','workspace-vault-detail','workspace-session-action','workspace-vault-status','auth-refresh','auth-sign-out','workspace','frameworks','account-name','account-role','sign-out',
+  'sign-in','auth-settings','workspace-settings','session-resume','auth-vault','auth-vault-detail','auth-session-action','auth-vault-status','workspace-vault','workspace-vault-detail','workspace-session-action','workspace-vault-status','auth-refresh','auth-sign-out','workspace','frameworks','account-name','account-role','sign-out',
   'context-name','workspace-heading','workspace-subtitle','refresh','native-cli','native-cli-write','server-indicator','mcp-open','create-run','mode-local',
   'mode-server','workspace-notice','runs-section','runs-heading','run-count','run-search','run-list','run-empty',
   'create-dialog','create-form','run-id','format','run-type','topic-field','topic','reference-field',
@@ -1146,6 +1146,12 @@ async function deleteRun(){
 }
 function setMode(next){if(busy||!freshWorkspace()||mode===next)return;mode=next;clearServer();clearMcp(true);clearReview(true);clearAgentPair(true);clearRetry(true);clearServerLifecycle(true);serverLifecycleBlocked=false;opNotice='';dom['run-search'].value='';renderWorkspace();if(next==='server'&&serverFrameworkAvailable(framework))void refreshServer();}
 rebuildFrameworks();
+async function openNativeSettings(){
+ if(document.visibilityState!=='visible'||!transport.available)return;
+ try{await transport.call('native_settings');}catch{if(document.visibilityState==='visible'){const target=state.authenticated?dom['workspace-notice']:dom['auth-detail'];target.textContent='Settings unavailable.';}}
+}
+dom['auth-settings'].addEventListener('click',openNativeSettings);
+dom['workspace-settings'].addEventListener('click',openNativeSettings);
 dom['sign-in'].addEventListener('click',signIn);
 dom['session-resume'].addEventListener('click',()=>sessionAction('resume'));
 dom['auth-session-action'].addEventListener('click',()=>sessionAction(availableSavedSession()||state.sessionRemembered?'forget':'remember'));

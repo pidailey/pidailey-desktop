@@ -226,6 +226,8 @@ fn show_profile(
             });
         })
         .build()?;
+    #[cfg(not(target_os="macos"))]
+    let _=window.hide_menu();
     // Native panel closes/destroys; never hide a second resident webview.
     window.on_window_event(move |event| {
         if matches!(event, WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed) && state.current(instance) {

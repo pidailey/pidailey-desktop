@@ -2,7 +2,7 @@
 
 This entry is separate from the existing browser site and the earlier inert pinned website-resource preview. It uses the exact already bundled transparent Pidailey mark and Google Sans Latin font. The renderer has no remote requests, credential inputs, storage of sessions, dynamic command names, or browser navigation. It is **not** authentication authority.
 
-Native integration must load exactly `frontend/workflow-local.html` in the dedicated `local-workspace` WebView label and restrict the twenty-eight commands to the exact installed application origin/route and label. Do not grant these capabilities to the remote Workflow/Console preview. The app CSP must allow self script modules and the exact documented Tauri-local IPC transport origin only. The page's meta CSP additionally denies remote asset/network/form/frame/object access. Existing browser UI and preview resources are unchanged.
+Native integration must load exactly `frontend/workflow-local.html` in the dedicated `local-workspace` WebView label and restrict the twenty-nine commands to the exact installed application origin/route and label. Do not grant these capabilities to the remote Workflow/Console preview. The app CSP must allow self script modules and the exact documented Tauri-local IPC transport origin only. The page's meta CSP additionally denies remote asset/network/form/frame/object access. No embedded website resources are shipped.
 
 ## Native contract
 
@@ -19,6 +19,7 @@ All operations use the fixed `window.__TAURI_INTERNALS__.invoke(command, args)` 
 - `local_create_run({request:{runId,graph,runType,title,agents,topic,referenceUrl}})`: explicit immutable local graph, type, lowercase agent per actual stage ID, nullable topic/reference. Short V7 allows Original or Reference; Video V8 distinct topic/reference routes; Clip V9 Reference only, Muse first, independent final reviewer. Local ID must be local-prefix and meet native constraints. No automatic dispatch, no remote submission or publishing. App confirms creation only after authoritative readback for same session, exact graph/run ID and run type.
 - `local_delete_run({request:{runId,graph,runInstance,expectedRevision}})`: explicit confirmation, exact current revision and instance. Native must verify creator identity and active state in an atomic operation. App refuses stale local state and re-reads after native completion, no blind retry.
 
+- `native_settings({})` opens the nonsecret bundled Settings panel from the exact visible native window. No identity, command or privileged action is accepted.
 - `native_cli({})`: starts the fixed local SDK terminal only via a native, authorized OS-local launch. Renderer sends no argument, shell, path, environment, token or credential; button hidden unless verified authenticated local workspace and native `cliAvailable:true`.
 
 ## Optional Local MCP pairing

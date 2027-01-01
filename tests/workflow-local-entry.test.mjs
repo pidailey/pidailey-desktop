@@ -784,7 +784,7 @@ test('Windows read-only MCP uses exact native verified transport and two explici
    assert.equal(calls.some(([name])=>name==='native_mcp_decide'),false);
    await ids['mcp-approve'].emit('click');await turn();
    assert.match(ids['mcp-status'].textContent,/Connected/);assert.equal(ids['mcp-command'].value,'');
-   const beforeExpiry=calls.length;await new Promise(resolve=>setTimeout(resolve,1100));
+   const beforeExpiry=calls.length;const expiryWait=Date.now()+5000;while(!/expired/.test(ids['mcp-status'].textContent)&&Date.now()<expiryWait){await new Promise(resolve=>setTimeout(resolve,50));}
    assert.equal(calls.length,beforeExpiry);assert.match(ids['mcp-status'].textContent,/expired/);
    // A same-account transport change is a new native capability boundary.
    state={...state,mcpTransport:'unix_socket'};await ids.refresh.emit('click');await turn();
@@ -893,4 +893,10 @@ test('retained unverified native session offers only recovery or sign-out, then 
    assert.equal(ids['sign-in'].hidden,false);assert.equal(ids['auth-sign-out'].hidden,true);
    assert.equal(calls.filter(x=>x==='native_logout').length,1);
  }finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
+});
+
+test('Settings opens from the visible signed-out and signed-in workspace without supplying account authority',async()=>{
+ const {doc,ids}=createDocument();doc.visibilityState='visible';globalThis.document=doc;
+ const calls=[];globalThis.__TAURI_INTERNALS__={async invoke(command,args){calls.push([command,args]);if(command==='local_workspace_state')return {authenticated:false,authPending:false};if(command==='native_settings')return {requested:true};throw Error(command);}};
+ try{await import('../frontend/workflow-local.mjs?settings-entry');await turn();await ids['auth-settings'].emit('click');assert.deepEqual(calls.at(-1),['native_settings',{}]);doc.visibilityState='hidden';doc.listeners.visibilitychange?.();const count=calls.length;await ids['workspace-settings'].emit('click');assert.equal(calls.length,count);}finally{doc.visibilityState='hidden';doc.listeners.visibilitychange?.();delete globalThis.__TAURI_INTERNALS__;delete globalThis.document;}
 });

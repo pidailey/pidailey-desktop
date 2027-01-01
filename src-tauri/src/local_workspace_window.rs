@@ -66,6 +66,8 @@ fn build(app:&tauri::AppHandle, visible:bool, startup:Arc<crate::startup::Startu
             }
         })
         .build()?;
+    #[cfg(not(target_os="macos"))]
+    let _=window.hide_menu();
     let handle=app.clone();
     window.on_window_event(move|event|{
         // Losing focus, closing/destruction, or a resize (platform minimize
@@ -97,7 +99,7 @@ fn preview_settings_data(prefs:&crate::desktop_preferences::Preferences)->crate:
         ..Default::default()
     }
 }
-fn preview_settings(app:&tauri::AppHandle,prefs:crate::desktop_preferences::Preferences,section:crate::desktop_panel::Section){
+pub(crate) fn preview_settings(app:&tauri::AppHandle,prefs:crate::desktop_preferences::Preferences,section:crate::desktop_panel::Section){
     if SETTINGS_OPENING.swap(true,Ordering::AcqRel){return;}
     let handle=app.clone();
     // Avoid constructing a secondary WebView synchronously in the native
@@ -124,6 +126,11 @@ fn preview_settings(app:&tauri::AppHandle,prefs:crate::desktop_preferences::Pref
 pub fn setup_preview(app:&tauri::App)->tauri::Result<()> {
     let gate=Arc::new(crate::startup::Startup::new());
     app.manage(gate.clone());
+    let prefs=crate::desktop_preferences::Preferences::load(app.path().app_config_dir().ok());
+    app.manage(prefs.clone());
+    // Windows and Linux use in-workspace Settings; no application menu bar.
+    #[cfg(target_os="macos")]
+    {
     let quit=tauri::menu::MenuItemBuilder::with_id("local_preview_quit","Quit Pidailey")
         .accelerator("CmdOrCtrl+Q").build(app)?;
     let settings=tauri::menu::MenuItemBuilder::with_id("local_preview_settings","Settings")
@@ -132,7 +139,6 @@ pub fn setup_preview(app:&tauri::App)->tauri::Result<()> {
     let submenu=tauri::menu::SubmenuBuilder::new(app,"Pidailey").item(&settings).item(&about).separator().item(&quit).build()?;
     let menu=tauri::menu::MenuBuilder::new(app).item(&submenu).build()?;
     app.set_menu(menu)?;
-    let prefs=crate::desktop_preferences::Preferences::load(app.path().app_config_dir().ok());
     app.on_menu_event(move|handle,event|{
         match event.id().as_ref(){
             "local_preview_quit"=>handle.exit(0),
@@ -141,6 +147,7 @@ pub fn setup_preview(app:&tauri::App)->tauri::Result<()> {
             _=>{}
         }
     });
+    }
     let splash=WebviewWindowBuilder::new(app,"startup",WebviewUrl::App("splash.html".into()))
         .title("Pidailey")
         .inner_size(340.0,250.0)

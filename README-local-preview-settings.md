@@ -1,8 +1,6 @@
 # Native workspace settings
 
-On normal app launch, the native **Pidailey →
-Settings** menu (Ctrl/Command+Shift+S) opens a separate bundled window. About
-is available from the same menu. There is no alternate embedded web profile.
+The in-workspace Settings button opens a separate bundled window before or after sign-in. About is available in that panel. Windows and Linux hide the application menu bar; macOS retains the native system menu. There is no alternate embedded web profile.
 
 The local profile reuses the established OLED Google Sans stylesheet,
 keyboard/contrast/reduced-motion design, local navigation reducer and

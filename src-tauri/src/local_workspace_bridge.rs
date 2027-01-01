@@ -1,5 +1,5 @@
 //! Typed, local-only IPC for the exact bundled Workspace window. Tauri ACL
-//! independently denies all five commands from the remote/other webviews.
+//! independently denies scoped commands from all other webviews.
 //! Identity, paths and operation authority are derived natively, never from JS.
 use crate::{desktop_auth::{DesktopAuth, LoginProgress}, local_runtime_process,
     local_workspace_window};
@@ -834,4 +834,14 @@ pub async fn native_cli_write_request(window:WebviewWindow,state:State<'_,Bridge
             Ok(json!({"opened":true,"scope":"local_write"}))
         }).await.map_err(|_|ERROR.to_owned())?
     }
+}
+
+/// Safe nonsecret local settings only; no account, URL, role or command inputs.
+#[tauri::command]
+pub async fn native_settings(window:WebviewWindow)->Result<Value,String>{
+    local_workspace_window::require_visible(&window).map_err(str::to_owned)?;
+    let app=window.app_handle();
+    let prefs=app.try_state::<crate::desktop_preferences::Preferences>().ok_or_else(||"Settings unavailable.".to_owned())?;
+    local_workspace_window::preview_settings(app,prefs.inner().clone(),crate::desktop_panel::Section::Settings);
+    Ok(json!({"requested":true}))
 }

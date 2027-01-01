@@ -1,0 +1,23 @@
+--- a/portal/worker/desktop-auth.js
++++ b/portal/worker/desktop-auth.js
+@@ -37,8 +37,9 @@
+  const fields=[...new URLSearchParams(raw)];return fields.length===2&&fields.map(([k])=>k).sort().join(',')==='attempt,code'?Object.fromEntries(fields):null;
+ }
+ const escape=x=>String(x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+-function html(content,status=200){
+- return new Response('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pidailey Desktop sign-in</title><style>'+approvalCss+'</style></head><body><main><img src="/brand.png" alt=""><h1>Pidailey Desktop</h1>'+content+'</main></body></html>',{status,headers:{...guardHeaders,'content-type':'text/html;charset=utf-8'}});
++// A form navigation with no-referrer sends Origin: null. Keep strict origin-only referrers only for the approval form; never send the attempt URL.
++function html(content,status=200,approvalForm=false){
++ return new Response('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pidailey Desktop sign-in</title><style>'+approvalCss+'</style></head><body><main><img src="/brand.png" alt=""><h1>Pidailey Desktop</h1>'+content+'</main></body></html>',{status,headers:{...guardHeaders,...(approvalForm?{'referrer-policy':'strict-origin'}:{}),'content-type':'text/html;charset=utf-8'}});
+ }
+ const snapshot=a=>({account_id:a.id,email:a.email,status:a.status,access:a.access,revision:a.revision});
+ export async function startDesktopAuth(req,env){
+@@ -58,7 +59,7 @@
+  if(!row||row.expires<=now()||row.browser_session)return html('<p>This sign-in link is no longer available. Return to Pidailey.</p>',400);
+  const a=await currentAccount(req,env);
+  if(!a)return html('<p>Sign in with your usual Workflow account first. Then return to this tab and select Continue.</p><p><a href="/login" target="_blank" rel="noopener noreferrer">Sign in to Workflow</a></p><p><a href="/desktop-auth?attempt='+escape(attempt)+'">Continue</a></p>');
+- return html('<p>Approve only a sign-in you initiated in your own desktop app.</p><p>Account: '+escape(a.email)+'</p><form method="post" action="/api/auth/desktop/approve"><input type="hidden" name="attempt" value="'+escape(attempt)+'"><label>Code shown in your app <input name="code" type="text" minlength="8" maxlength="8" pattern="[A-Fa-f0-9]{8}" autocomplete="off" required></label><button type="submit">Approve desktop sign-in</button></form>');
++ return html('<p>Approve only a sign-in you initiated in your own desktop app.</p><p>Account: '+escape(a.email)+'</p><form method="post" action="/api/auth/desktop/approve"><input type="hidden" name="attempt" value="'+escape(attempt)+'"><label>Code shown in your app <input name="code" type="text" minlength="8" maxlength="8" pattern="[A-Fa-f0-9]{8}" autocomplete="off" required></label><button type="submit">Approve desktop sign-in</button></form>',200,true);
+ }
+ export async function approveDesktopAuth(req,env){
+  if(!enabled(env))return unavailable();if(!browserPost(req,env))return forbidden();

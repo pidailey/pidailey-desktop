@@ -82,6 +82,7 @@ fn main() {
             local_workspace_bridge::native_session_remember,
             local_workspace_bridge::native_session_forget,
             local_workspace_bridge::native_cli_write_request,
+            local_workspace_bridge::native_settings,
             local_mcp_pair::native_mcp_start,
             local_mcp_pair::native_mcp_status,
             local_mcp_pair::native_mcp_decide,
